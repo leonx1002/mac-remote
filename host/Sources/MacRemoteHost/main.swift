@@ -1,6 +1,9 @@
 import Foundation
 import AppKit
 
+setbuf(stdout, nil)
+setbuf(stderr, nil)
+
 struct LaunchOptions {
     var headless = false
     var syntheticTestSource = false

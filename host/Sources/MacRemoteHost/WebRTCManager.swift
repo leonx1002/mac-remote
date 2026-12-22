@@ -23,6 +23,7 @@ struct StreamConfigPayload: Codable, Equatable {
     var profile: String?      // remote-work, gaming, high-quality
     var codec: String // auto, h264, hevc
     var hardwareEncoding: Bool
+    var hideRemoteCursor: Bool?
 
     static let `default` = StreamConfigPayload(
         resolution: "auto",
@@ -37,7 +38,7 @@ struct StreamConfigPayload: Codable, Equatable {
 
     // Tolerate number or string for fps sent from JSON
     enum CodingKeys: String, CodingKey {
-        case resolution, fps, bitrateMode, manualBitrateKbps, streamingMode, profile, codec, hardwareEncoding
+        case resolution, fps, bitrateMode, manualBitrateKbps, streamingMode, profile, codec, hardwareEncoding, hideRemoteCursor
     }
 
     init(
@@ -48,7 +49,8 @@ struct StreamConfigPayload: Codable, Equatable {
         streamingMode: String,
         profile: String? = "remote-work",
         codec: String,
-        hardwareEncoding: Bool
+        hardwareEncoding: Bool,
+        hideRemoteCursor: Bool? = false
     ) {
         self.resolution = resolution
         self.fps = fps
@@ -58,6 +60,7 @@ struct StreamConfigPayload: Codable, Equatable {
         self.profile = profile
         self.codec = codec
         self.hardwareEncoding = hardwareEncoding
+        self.hideRemoteCursor = hideRemoteCursor
     }
 
     init(from decoder: Decoder) throws {
@@ -76,6 +79,7 @@ struct StreamConfigPayload: Codable, Equatable {
         profile = try c.decodeIfPresent(String.self, forKey: .profile) ?? "remote-work"
         codec = try c.decodeIfPresent(String.self, forKey: .codec) ?? "h264"
         hardwareEncoding = try c.decodeIfPresent(Bool.self, forKey: .hardwareEncoding) ?? true
+        hideRemoteCursor = try c.decodeIfPresent(Bool.self, forKey: .hideRemoteCursor) ?? false
     }
 }
 
@@ -392,9 +396,13 @@ final class WebRTCManager: NSObject, ScreenCapturerDelegate {
         case "1440p": targetMaxHeight = 1440
         case "4k": targetMaxHeight = 2160
         default:
-            // Auto: cap at 1080p for consistent 60fps & minimal Wi-Fi/encode latency on 2018 Intel MBP; user can pick 1440p manually
-            let clientH = Int(Double(caps?.maxHeight ?? 1080) * min(2.0, caps?.dpr ?? 1.0))
-            targetMaxHeight = min(dispH, max(720, min(1080, clientH)))
+            let clientH = Int(Double(caps?.maxHeight ?? 1440) * min(2.0, caps?.dpr ?? 1.0))
+            if cfg.profile == "gaming" {
+                targetMaxHeight = min(dispH, max(1080, min(1200, clientH)))
+            } else {
+                // Deliver crisp QHD / Retina height (up to 1440p) for Remote Work & High Quality
+                targetMaxHeight = min(dispH, max(1080, min(1440, clientH)))
+            }
         }
 
         let clampedH = min(dispH, Int(Double(targetMaxHeight) * scale))
@@ -415,7 +423,7 @@ final class WebRTCManager: NSObject, ScreenCapturerDelegate {
             width: targetW,
             height: targetH,
             fps: targetFps,
-            showsCursor: true,
+            showsCursor: !(cfg.hideRemoteCursor ?? false),
             queueDepth: qDepth
         )
     }
@@ -426,15 +434,15 @@ final class WebRTCManager: NSObject, ScreenCapturerDelegate {
         }
         let base: Int
         switch config.resolution {
-        case "720p": base = 6_000
-        case "1080p": base = 11_000
-        case "1440p": base = 17_000
-        case "4k": base = 26_000
-        default: base = 10_000
+        case "720p": base = 7_500
+        case "1080p": base = 14_000
+        case "1440p": base = 22_000
+        case "4k": base = 32_000
+        default: base = (config.profile == "gaming" ? 13_000 : 18_000)
         }
         switch config.streamingMode {
-        case "low-latency": return Int(Double(base) * 0.82)
-        case "high-quality": return Int(Double(base) * 1.45)
+        case "low-latency": return Int(Double(base) * 0.92)
+        case "high-quality": return Int(Double(base) * 1.4)
         default: return base
         }
     }
@@ -443,29 +451,19 @@ final class WebRTCManager: NSObject, ScreenCapturerDelegate {
         sessionLock.lock()
         let cfg = currentConfig
         let bitrateBps = adaptiveBitrateKbps * 1000
-        let profile = computeCaptureProfileLocked(cfg: cfg, caps: currentClientCaps, scale: adaptiveScaleFactor)
         let activePeers = Array(peers.values)
         sessionLock.unlock()
 
-        let maintainResolution = (currentConfig.profile == "remote-work" || currentConfig.profile == "high-quality" || currentConfig.streamingMode == "high-quality")
+        let profile = computeCaptureProfile()
+        let maintainResolution = (cfg.profile == "remote-work" || cfg.profile == "high-quality" || cfg.streamingMode == "high-quality")
         for peer in activePeers {
             peer.applyEncodingParameters(
                 maxBitrateBps: bitrateBps,
-                minBitrateBps: max(800_000, bitrateBps / 5),
+                minBitrateBps: max(1_500_000, bitrateBps / 4),
                 maxFramerate: profile.fps,
                 maintainResolution: maintainResolution
             )
         }
-    }
-
-    private func computeCaptureProfileLocked(cfg: StreamConfigPayload, caps: ClientCapabilitiesPayload?, scale: Double) -> CaptureProfile {
-        let displays = SystemCapabilities.queryDisplays()
-        let main = displays.first(where: { $0.isMain }) ?? displays.first
-        let dispW = main?.width ?? 1920
-        let dispH = main?.height ?? 1080
-        let dispHz = max(30, main?.refreshRateHz ?? 60)
-        let requestedFps = Int(cfg.fps) ?? min(dispHz, caps?.refreshRateHz ?? 60)
-        return CaptureProfile(displayID: main?.id ?? CGMainDisplayID(), width: dispW, height: dispH, fps: min(dispHz, requestedFps), showsCursor: true)
     }
 
     // MARK: - Stats & ABR Loop
@@ -746,7 +744,7 @@ private final class PeerSession: NSObject, RTCPeerConnectionDelegate, RTCDataCha
             enc.bitratePriority = 4.0
         }
         sender.parameters = params
-        peerConnection?.setBweMinBitrateBps(NSNumber(value: minBitrateBps), currentBitrateBps: NSNumber(value: max(minBitrateBps, min(maxBitrateBps, 6_000_000))), maxBitrateBps: NSNumber(value: maxBitrateBps))
+        peerConnection?.setBweMinBitrateBps(NSNumber(value: minBitrateBps), currentBitrateBps: NSNumber(value: max(minBitrateBps, min(maxBitrateBps, 12_000_000))), maxBitrateBps: NSNumber(value: maxBitrateBps))
     }
 
     func updateEncodeHints(encodeMs: Double, captureFps: Double) {
@@ -834,7 +832,7 @@ private final class PeerSession: NSObject, RTCPeerConnectionDelegate, RTCDataCha
             if lines[i].hasPrefix("a=fmtp:") {
                 let pt = String(lines[i].dropFirst("a=fmtp:".count).split(separator: " ").first ?? "")
                 if h264Pts.contains(pt) && !lines[i].contains("x-google-start-bitrate") {
-                    lines[i] += ";x-google-min-bitrate=1500;x-google-start-bitrate=6000;x-google-max-bitrate=25000"
+                    lines[i] += ";x-google-min-bitrate=2500;x-google-start-bitrate=12000;x-google-max-bitrate=45000"
                 }
             } else if lines[i].hasPrefix("m=video ") {
                 let comps = lines[i].split(separator: " ").map(String.init)

@@ -65,7 +65,8 @@ final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
                 width: Self.even(max(320, profile.width)),
                 height: Self.even(max(240, profile.height)),
                 fps: max(15, min(120, profile.fps)),
-                showsCursor: profile.showsCursor
+                showsCursor: profile.showsCursor,
+                queueDepth: max(1, min(4, profile.queueDepth))
             )
             return currentProfile
         }
@@ -172,6 +173,9 @@ final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         config.showsCursor = profile.showsCursor
         config.scalesToFit = true
         config.capturesAudio = false
+        if #available(macOS 14.0, *) {
+            config.shouldBeOpaque = true
+        }
         return config
     }
 

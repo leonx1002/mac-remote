@@ -26,6 +26,7 @@ final class HostAppState: ObservableObject, WebRTCManagerObserver {
     @Published var passkeyCount: Int = 0
     @Published var remoteAccess: RemoteAccessStatus?
     @Published var funnelMessage: String?
+    @Published var confirmDeleteAccounts: Bool = false
 
     private let configStore: ConfigStore
     private let authManager: AuthManager
@@ -87,6 +88,16 @@ final class HostAppState: ObservableObject, WebRTCManagerObserver {
         } else {
             accountSavedMessage = "Fehler beim Speichern."
         }
+    }
+
+    func deleteAllAccounts() {
+        authManager.deleteAllAccounts()
+        accountUsername = ""
+        accountPasswordInput = ""
+        accountConfigured = false
+        passkeyCount = 0
+        accountSavedMessage = "Alle Konten, Passkeys und Web-Sitzungen gelöscht."
+        server.broadcastHostStatus()
     }
 
     func refreshPermissions() {
@@ -383,7 +394,19 @@ struct HostControlView: View {
                             Text(msg).font(.caption).foregroundStyle(.secondary)
                         }
                         Spacer()
+                        Button("Alle Accounts löschen", role: .destructive) {
+                            state.confirmDeleteAccounts = true
+                        }
+                        .disabled(!state.accountConfigured && state.passkeyCount == 0)
                         Button("Konto speichern") { state.saveAccountCredentials() }
+                    }
+                    .alert("Alle Accounts & Passkeys löschen?", isPresented: $state.confirmDeleteAccounts) {
+                        Button("Abbrechen", role: .cancel) {}
+                        Button("Alle löschen", role: .destructive) {
+                            state.deleteAllAccounts()
+                        }
+                    } message: {
+                        Text("Alle gespeicherten Benutzerkonten, registrierten Passkeys und aktiven Browser-Sitzungen werden unwiderruflich entfernt.")
                     }
                     if let ra = state.remoteAccess {
                         Divider()

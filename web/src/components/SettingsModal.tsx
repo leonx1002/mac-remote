@@ -203,6 +203,20 @@ export const SettingsModal: React.FC<Props> = ({ open, onClose, config, hostInfo
 
           <div className="setting-row">
             <div className="setting-label">
+              <span className="setting-title">Nur eigenen Zeiger anzeigen (Mac-Maus ausblenden)</span>
+              <span className="setting-desc">
+                Falls iPadOS trotz Vollbild seinen runden Trackpad-Punkt zeigt, bleibt so nur ein Zeiger sichtbar.
+              </span>
+            </div>
+            <input
+              type="checkbox"
+              checked={Boolean(config.hideRemoteCursor)}
+              onChange={(e) => onChange({ hideRemoteCursor: e.target.checked })}
+            />
+          </div>
+
+          <div className="setting-row">
+            <div className="setting-label">
               <span className="setting-title">Maus-Fangmodus (Pointer Lock)</span>
               <span className="setting-desc">Relative Mausbewegungen für Desktop-Browser</span>
             </div>

@@ -1,6 +1,7 @@
 import React from 'react';
 import {
   AlertTriangle,
+  Cpu,
   Gamepad2,
   KeyRound,
   Laptop,
@@ -51,29 +52,34 @@ export const HomeView: React.FC<Props> = ({
   const isConnecting =
     phase === 'authenticating' || phase === 'awaiting_approval' || phase === 'negotiating';
 
+  const mainDisplay =
+    hostInfo?.capabilities.displays.find((d) => d.isMain) ?? hostInfo?.capabilities.displays[0];
+
   return (
     <main className="lobby-shell">
-      <div className="lobby-container">
-        <section className="glass-card">
+      <div className="lobby-container wide">
+        <section className="glass-card hero-card">
           <div className="brand-header">
             <div className="brand-title-wrap">
               <div className="brand-icon">
                 <Monitor size={22} />
               </div>
               <div>
-                <h1 className="brand-title">Mac Remote</h1>
+                <h1 className="brand-title">{hostInfo ? hostInfo.hostName : 'Mac Remote'}</h1>
                 <p className="brand-sub">
-                  {hostInfo ? `${hostInfo.hostName} • ${hostInfo.macModel}` : 'Suche Mac Host…'}
+                  {hostInfo
+                    ? `${hostInfo.macModel} • ${hostInfo.macOSVersion}${mainDisplay ? ` • ${mainDisplay.width}×${mainDisplay.height}` : ''}`
+                    : 'Suche Mac Host…'}
                 </p>
               </div>
             </div>
             <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
               <div className="status-pill">
                 <span className={`status-dot ${hostReachable ? 'online' : 'offline'}`} />
-                <span>{hostReachable ? 'Online' : 'Offline'}</span>
+                <span>{hostReachable ? 'Bereit' : 'Offline'}</span>
               </div>
-              <button className="pill-btn" onClick={onLogout} title="Abmelden & Sitzung beenden">
-                <LogOut size={15} />
+              <button className="icon-btn" onClick={onLogout} title="Abmelden & Sitzung beenden">
+                <LogOut size={16} />
               </button>
             </div>
           </div>
@@ -86,57 +92,72 @@ export const HomeView: React.FC<Props> = ({
               </div>
             </div>
             <div className="info-tile">
-              <div className="info-label">Passkeys / Sicherheit</div>
-              <div className="info-value">
-                {authStatus?.passkeyCount ? `${authStatus.passkeyCount} Apple Passkey(s)` : 'Passwort aktiv'}
-              </div>
-            </div>
-            <div className="info-tile">
-              <div className="info-label">Transport</div>
+              <div className="info-label">Passkeys & Schutz</div>
               <div className="info-value" style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                <Wifi size={14} />
+                <ShieldCheck size={14} style={{ color: authStatus?.passkeyCount ? 'var(--green)' : 'var(--text-secondary)' }} />
                 <span>
-                  {hostInfo?.remoteAccess?.funnelActive ? 'Tailscale Funnel + WebRTC' : 'WebRTC P2P / TURN'}
+                  {authStatus?.passkeyCount ? `${authStatus.passkeyCount} Apple Passkey(s)` : 'Argon2id aktiv'}
                 </span>
               </div>
             </div>
             <div className="info-tile">
-              <div className="info-label">Encoder & Display</div>
-              <div className="info-value">
-                {hostInfo?.capabilities.hardwareH264 ? 'VideoToolbox HW' : 'SW'} •{' '}
-                {hostInfo?.capabilities.maxRefreshRateHz ?? 60} Hz
+              <div className="info-label">Netzwerk & Pfad</div>
+              <div className="info-value" style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                <Wifi size={14} style={{ color: 'var(--accent)' }} />
+                <span>
+                  {hostInfo?.remoteAccess?.funnelActive ? 'Tailscale Funnel + P2P' : 'WebRTC P2P / TURN'}
+                </span>
+              </div>
+            </div>
+            <div className="info-tile">
+              <div className="info-label">Hardware-Pipeline</div>
+              <div className="info-value" style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                <Cpu size={14} style={{ color: 'var(--green)' }} />
+                <span>
+                  {hostInfo?.capabilities.hardwareH264 ? 'VideoToolbox Low-Lat' : 'SW'} •{' '}
+                  {hostInfo?.capabilities.maxRefreshRateHz ?? 60} Hz
+                </span>
               </div>
             </div>
           </div>
 
-          <div style={{ marginBottom: 16 }}>
-            <div className="info-label" style={{ marginBottom: 8 }}>
-              Nutzungsprofil
+          <div style={{ marginBottom: 18 }}>
+            <div className="info-label" style={{ marginBottom: 10 }}>
+              Streaming-Profil wählen
             </div>
-            <div className="profile-pills">
+            <div className="profile-cards">
               <button
                 type="button"
-                className={`profile-pill ${activeProfile === 'remote-work' ? 'active' : ''}`}
+                className={`profile-pill profile-card ${activeProfile === 'remote-work' ? 'active' : ''}`}
                 onClick={() => onSelectProfile('remote-work')}
               >
-                <Laptop size={15} />
-                <span>Remote Work</span>
+                <div className="profile-card-top">
+                  <Laptop size={16} />
+                  <span>Remote Work</span>
+                </div>
+                <span className="profile-card-sub">Bis 1440p • Scharfer Text</span>
               </button>
               <button
                 type="button"
-                className={`profile-pill ${activeProfile === 'gaming' ? 'active' : ''}`}
+                className={`profile-pill profile-card ${activeProfile === 'gaming' ? 'active' : ''}`}
                 onClick={() => onSelectProfile('gaming')}
               >
-                <Gamepad2 size={15} />
-                <span>Gaming</span>
+                <div className="profile-card-top">
+                  <Gamepad2 size={16} />
+                  <span>Gaming</span>
+                </div>
+                <span className="profile-card-sub">Ultra-Low Latency • 60+ FPS</span>
               </button>
               <button
                 type="button"
-                className={`profile-pill ${activeProfile === 'high-quality' ? 'active' : ''}`}
+                className={`profile-pill profile-card ${activeProfile === 'high-quality' ? 'active' : ''}`}
                 onClick={() => onSelectProfile('high-quality')}
               >
-                <Sparkles size={15} />
-                <span>High Quality</span>
+                <div className="profile-card-top">
+                  <Sparkles size={16} />
+                  <span>High Quality</span>
+                </div>
+                <span className="profile-card-sub">1440p+ • Max. Bildqualität</span>
               </button>
             </div>
           </div>
@@ -144,18 +165,20 @@ export const HomeView: React.FC<Props> = ({
           <div className="action-row">
             <button
               type="button"
-              className="btn-primary"
+              className="btn-primary hero-connect-btn"
               onClick={onConnect}
               disabled={!hostReachable || isConnecting}
             >
-              <Zap size={17} />
+              <Zap size={18} />
               <span>{isConnecting ? statusMessage || 'Verbinde…' : 'Mit Mac verbinden'}</span>
             </button>
             <button type="button" className="btn-secondary" onClick={onOpenSessions} title="Geräte & Passkeys">
-              <KeyRound size={17} />
+              <KeyRound size={16} />
+              <span className="hide-sm">Geräte</span>
             </button>
             <button type="button" className="btn-secondary" onClick={onOpenSettings} title="Einstellungen">
-              <Settings size={17} />
+              <Settings size={16} />
+              <span className="hide-sm">Optionen</span>
             </button>
           </div>
 
@@ -170,8 +193,8 @@ export const HomeView: React.FC<Props> = ({
             <div className="banner info">
               <ShieldCheck size={17} style={{ flexShrink: 0, marginTop: 2 }} />
               <div>
-                Empfehlung: Unter <strong>Geräte & Passkeys</strong> deinen Apple Passkey (iPhone
-                Face ID) registrieren, damit du dich auf Schul-Laptops per QR-Code anmelden kannst.
+                Tipp: Unter <strong>Geräte</strong> deinen Apple Passkey (iPhone Face ID) registrieren,
+                um dich an fremden Laptops bequem per QR-Code anzumelden.
               </div>
             </div>
           )}

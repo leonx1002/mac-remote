@@ -65,8 +65,14 @@ export const RemoteStage: React.FC<Props> = ({
   const [toolbarExpanded, setToolbarExpanded] = useState(true);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [pointerLocked, setPointerLocked] = useState(false);
+  const [ipadTrackpadHint, setIpadTrackpadHint] = useState(false);
   const [ripples, setRipples] = useState<TapRipple[]>([]);
   const rippleIdRef = useRef(0);
+  const ipadHintShownRef = useRef(false);
+
+  const isIPadClient =
+    /iPad/i.test(navigator.userAgent || '') ||
+    (/Macintosh/i.test(navigator.userAgent || '') && (navigator.maxTouchPoints || 0) > 1);
 
   // Touch state
   const touchStateRef = useRef<{
@@ -253,6 +259,10 @@ export const RemoteStage: React.FC<Props> = ({
 
   const handlePointerMove = (e: React.PointerEvent<HTMLVideoElement>) => {
     if (e.pointerType === 'touch') return;
+    if (isIPadClient && !ipadHintShownRef.current) {
+      ipadHintShownRef.current = true;
+      setIpadTrackpadHint(true);
+    }
     if (document.pointerLockElement === e.currentTarget) {
       sendBinaryInput(encodeMouseMoveRel(e.movementX, e.movementY, e.buttons));
       return;
@@ -461,11 +471,12 @@ export const RemoteStage: React.FC<Props> = ({
   };
 
   return (
-    <div className="stream-root" ref={stageRef}>
-      <div className="stream-stage">
+    <div className="stream-root hide-cursor-zone" ref={stageRef}>
+      <div className="stream-stage hide-cursor">
         <video
           ref={videoRef}
-          className={`stream-video ${!config.touchMode ? 'hide-cursor' : ''}`}
+          className="stream-video hide-cursor"
+          style={{ transform: 'translateZ(0)' }}
           autoPlay
           playsInline
           muted
@@ -583,6 +594,20 @@ export const RemoteStage: React.FC<Props> = ({
         {(statusMessage || pointerLocked) && (
           <div className="status-pill" style={{ fontSize: 11.5 }}>
             {statusMessage || 'Maus gefangen (Esc zum Lösen)'}
+          </div>
+        )}
+        {ipadTrackpadHint && (
+          <div className="status-pill trackpad-hint-pill">
+            <span>
+              iPad-Trackpad aktiv · Tipp für 1 Zeiger: Vollbild nutzen oder iPad-Einstellungen → Bedienungshilfen → Zeigersteuerung → „Zeiger automatisch ausblenden“
+            </span>
+            <button
+              type="button"
+              className="hint-close-btn"
+              onClick={() => setIpadTrackpadHint(false)}
+            >
+              OK
+            </button>
           </div>
         )}
       </div>

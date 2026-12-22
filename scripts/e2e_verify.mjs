@@ -280,6 +280,9 @@ async function main() {
       await sleep(350);
     }
     console.log('[E2E] Live WebRTC stream:', streamMetrics);
+    if (!streamMetrics || streamMetrics.videoWidth === 0) {
+      console.log('[E2E] Host logs:\n' + hostOutput);
+    }
     assert.ok(streamMetrics && streamMetrics.videoWidth > 0, 'Video element never received frames');
     assert.ok(streamMetrics.overlayText.includes('Ping / Jitter'));
     assert.ok(streamMetrics.overlayText.includes('Decoder'));
@@ -298,6 +301,9 @@ async function main() {
     const afterLogoutText = await cdp.evalJS(`document.body.innerText`);
     assert.ok(afterLogoutText.includes('Anmelden'), 'Expected return to LoginView after logout');
     console.log('[E2E] Clean disconnect & logout verified. ALL E2E CHECKS PASSED!');
+  } catch (err) {
+    console.log('[E2E] Host logs on failure:\n' + hostOutput);
+    throw err;
   } finally {
     cdp?.close();
     chromeProc?.kill('SIGKILL');
@@ -309,6 +315,7 @@ async function main() {
 }
 
 main().catch((err) => {
+
   console.error('[E2E] FAILED:', err);
   process.exit(1);
 });

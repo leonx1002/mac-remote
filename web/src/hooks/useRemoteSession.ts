@@ -61,7 +61,7 @@ export function profilePresetPatch(profile: StreamingProfile): Partial<StreamCon
         profile: 'gaming',
         streamingMode: 'low-latency',
         resolution: 'auto',
-        fps: 60,
+        fps: 'auto',
         bitrateMode: 'auto',
       };
     case 'high-quality':
@@ -69,16 +69,16 @@ export function profilePresetPatch(profile: StreamingProfile): Partial<StreamCon
         profile: 'high-quality',
         streamingMode: 'high-quality',
         resolution: '1440p',
-        fps: 60,
+        fps: 'auto',
         bitrateMode: 'auto',
       };
     case 'remote-work':
     default:
       return {
         profile: 'remote-work',
-        streamingMode: 'balanced',
-        resolution: '1080p',
-        fps: 60,
+        streamingMode: 'low-latency',
+        resolution: 'auto',
+        fps: 'auto',
         bitrateMode: 'auto',
       };
   }
@@ -409,10 +409,18 @@ export function useRemoteSession() {
   }, [disconnect, refreshHostAndAuth]);
 
   const applyReceiverLatencyHints = useCallback((pc: RTCPeerConnection, streamingMode: StreamConfig['streamingMode']) => {
-    const targetSec = streamingMode === 'low-latency' ? 0 : streamingMode === 'balanced' ? 0.012 : 0.03;
+    const targetSec = streamingMode === 'low-latency' ? 0 : streamingMode === 'balanced' ? 0.005 : 0.018;
+    const hint = configRef.current.profile === 'gaming' ? 'motion' : 'detail';
     for (const t of pc.getTransceivers()) {
       const receiver = t.receiver as LowLatencyReceiver | undefined;
       if (!receiver) continue;
+      if (receiver.track && 'contentHint' in receiver.track) {
+        try {
+          receiver.track.contentHint = hint;
+        } catch {
+          // ignore
+        }
+      }
       if ('playoutDelayHint' in receiver) {
         try {
           receiver.playoutDelayHint = targetSec;
@@ -473,6 +481,7 @@ export function useRemoteSession() {
           streamingMode: next.streamingMode,
           codec: next.codec,
           hardwareEncoding: next.hardwareEncoding,
+          hideRemoteCursor: Boolean(next.hideRemoteCursor),
         };
         if (controlChannelRef.current?.readyState === 'open') {
           controlChannelRef.current.send(JSON.stringify({ type: 'update_config', config: hostPayload }));
@@ -554,6 +563,7 @@ export function useRemoteSession() {
                   streamingMode: cfg.streamingMode,
                   codec: cfg.codec,
                   hardwareEncoding: cfg.hardwareEncoding,
+                  hideRemoteCursor: Boolean(cfg.hideRemoteCursor),
                 },
               })
             );
@@ -602,6 +612,13 @@ export function useRemoteSession() {
             pcRef.current = pc;
 
             pc.ontrack = (e) => {
+              if ('contentHint' in e.track) {
+                try {
+                  e.track.contentHint = configRef.current.profile === 'gaming' ? 'motion' : 'detail';
+                } catch {
+                  // ignore
+                }
+              }
               const stream = e.streams[0] || new MediaStream([e.track]);
               setRemoteStream(stream);
               applyReceiverLatencyHints(pc, configRef.current.streamingMode);

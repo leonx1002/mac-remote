@@ -135,6 +135,20 @@ final class AuthManager {
         return true
     }
 
+    func deleteAllAccounts() {
+        lock.lock()
+        authDB = nil
+        webSessions.removeAll()
+        preAuths.removeAll()
+        failedAttemptsByIP.removeAll()
+        try? FileManager.default.removeItem(at: Self.authFileURL)
+        try? FileManager.default.removeItem(at: Self.sessionsFileURL)
+        lock.unlock()
+
+        configStore.rotateSecret()
+        onAllSessionsRevoked?()
+    }
+
     // MARK: - Step 1: Argon2id Password Login
     func verifyPasswordStep(
         username: String,

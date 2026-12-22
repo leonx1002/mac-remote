@@ -16,6 +16,7 @@ export interface StreamConfig {
   codec: CodecPreference;
   hardwareEncoding: boolean;
   touchMode: boolean;
+  hideRemoteCursor?: boolean;
   performanceOverlay: boolean;
   pointerLock: boolean;
   mapCtrlToCmd: boolean;

@@ -7,6 +7,7 @@ import {
   QrCode,
   ShieldCheck,
   Smartphone,
+  User,
 } from 'lucide-react';
 import { AuthStatusInfo, HostPublicInfo } from '../types/protocol';
 import { isWebAuthnSupported } from '../utils/webauthn';
@@ -71,7 +72,6 @@ export const LoginView: React.FC<Props> = ({
       setPassword('');
       if (res.requiresPasskey) {
         setStep2Required(true);
-        // Automatically launch WebAuthn prompt so the school laptop shows Passkey / QR option immediately
         if (webAuthnOk) {
           await onLoginPasskey();
         }
@@ -98,7 +98,7 @@ export const LoginView: React.FC<Props> = ({
   return (
     <main className="lobby-shell">
       <div className="lobby-container">
-        <section className="glass-card">
+        <section className="glass-card hero-card">
           <div className="brand-header">
             <div className="brand-title-wrap">
               <div className="brand-icon">
@@ -107,7 +107,7 @@ export const LoginView: React.FC<Props> = ({
               <div>
                 <h1 className="brand-title">Mac Remote</h1>
                 <p className="brand-sub">
-                  {hostInfo ? `${hostInfo.hostName} • Sicherer Fernzugriff` : 'Verbinde mit Host…'}
+                  {hostInfo ? `${hostInfo.hostName} • ${hostInfo.macModel}` : 'Verbinde mit Host…'}
                 </p>
               </div>
             </div>
@@ -117,44 +117,64 @@ export const LoginView: React.FC<Props> = ({
             </div>
           </div>
 
+          {!needsSetup && (
+            <div className="step-tracker" aria-label="Anmeldeschritte">
+              <div className={`step-chip ${!step2Required ? 'active' : 'done'}`}>
+                <span className="step-num">1</span>
+                <span>Passwort</span>
+              </div>
+              <div className="step-line" />
+              <div className={`step-chip ${step2Required ? 'active' : ''}`}>
+                <span className="step-num">2</span>
+                <span>Apple Passkey</span>
+              </div>
+            </div>
+          )}
+
           {needsSetup ? (
-            <form onSubmit={handleSetup} style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+            <form onSubmit={handleSetup} className="auth-form">
               <div className="banner info" style={{ marginTop: 0 }}>
                 <ShieldCheck size={18} style={{ flexShrink: 0, marginTop: 2 }} />
                 <div>
                   <strong>Ersteinrichtung (Argon2id + Passkey)</strong>
                   <div>
-                    Lege dein Konto lokal auf dem Mac fest (min. 8 Zeichen Passwort). Danach kannst
-                    du deinen iPhone-Passkey hinzufügen.
+                    Erstelle jetzt deinen persönlichen Zugang auf dem Host (min. 8 Zeichen). Danach
+                    kannst du deinen iPhone-Passkey hinzufügen.
                   </div>
                 </div>
               </div>
-              <input
-                className="auth-input"
-                type="text"
-                placeholder="Benutzername oder E-Mail"
-                autoComplete="username"
-                value={username}
-                onChange={(e) => setUsername(e.target.value)}
-                required
-              />
-              <input
-                className="auth-input"
-                type="password"
-                placeholder="Sicheres Passwort (min. 8 Zeichen)"
-                autoComplete="new-password"
-                value={password}
-                onChange={(e) => setPassword(e.target.value)}
-                minLength={8}
-                required
-              />
+              <div className="input-wrap">
+                <User size={16} className="input-icon" />
+                <input
+                  className="auth-input with-icon"
+                  type="text"
+                  placeholder="Benutzername oder E-Mail"
+                  autoComplete="username"
+                  value={username}
+                  onChange={(e) => setUsername(e.target.value)}
+                  required
+                />
+              </div>
+              <div className="input-wrap">
+                <Lock size={16} className="input-icon" />
+                <input
+                  className="auth-input with-icon"
+                  type="password"
+                  placeholder="Sicheres Passwort (min. 8 Zeichen)"
+                  autoComplete="new-password"
+                  value={password}
+                  onChange={(e) => setPassword(e.target.value)}
+                  minLength={8}
+                  required
+                />
+              </div>
               <button className="btn-primary" type="submit" disabled={busy || !hostReachable}>
                 <Lock size={16} />
                 <span>{busy ? 'Speichere (Argon2id)…' : 'Konto erstellen'}</span>
               </button>
             </form>
           ) : step2Required ? (
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+            <div className="auth-form">
               <div className="banner info" style={{ marginTop: 0 }}>
                 <QrCode size={18} style={{ flexShrink: 0, marginTop: 2 }} />
                 <div>
@@ -197,25 +217,31 @@ export const LoginView: React.FC<Props> = ({
               </button>
             </div>
           ) : (
-            <form onSubmit={handlePasswordSubmit} style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-              <input
-                className="auth-input"
-                type="text"
-                placeholder="Benutzername oder E-Mail"
-                autoComplete="username"
-                value={username}
-                onChange={(e) => setUsername(e.target.value)}
-                required
-              />
-              <input
-                className="auth-input"
-                type="password"
-                placeholder="Passwort"
-                autoComplete="current-password"
-                value={password}
-                onChange={(e) => setPassword(e.target.value)}
-                required
-              />
+            <form onSubmit={handlePasswordSubmit} className="auth-form">
+              <div className="input-wrap">
+                <User size={16} className="input-icon" />
+                <input
+                  className="auth-input with-icon"
+                  type="text"
+                  placeholder="Benutzername oder E-Mail"
+                  autoComplete="username"
+                  value={username}
+                  onChange={(e) => setUsername(e.target.value)}
+                  required
+                />
+              </div>
+              <div className="input-wrap">
+                <Lock size={16} className="input-icon" />
+                <input
+                  className="auth-input with-icon"
+                  type="password"
+                  placeholder="Passwort"
+                  autoComplete="current-password"
+                  value={password}
+                  onChange={(e) => setPassword(e.target.value)}
+                  required
+                />
+              </div>
 
               <label className="checkbox-row">
                 <input
@@ -224,7 +250,7 @@ export const LoginView: React.FC<Props> = ({
                   onChange={(e) => setUntrustedDevice(e.target.checked)}
                 />
                 <span>
-                  Fremdes Gerät (z. B. Schul-Laptop) — kurze Sitzungsdauer, keine dauerhafte Speicherung
+                  Fremdes Gerät (z. B. Schul-Laptop) — kurze Sitzung, keine dauerhafte Speicherung
                 </span>
               </label>
 
@@ -249,18 +275,11 @@ export const LoginView: React.FC<Props> = ({
           )}
 
           {authStatus?.allowLocalPin && (
-            <div style={{ marginTop: 14, borderTop: '1px solid var(--border)', paddingTop: 12 }}>
+            <div className="lan-pin-box">
               <button
                 type="button"
+                className="lan-pin-toggle"
                 onClick={() => setShowLanPin((v) => !v)}
-                style={{
-                  background: 'none',
-                  border: 'none',
-                  color: 'var(--text-secondary)',
-                  cursor: 'pointer',
-                  fontSize: 12.5,
-                  padding: 0,
-                }}
               >
                 {showLanPin ? '▼ Lokaler WLAN-PIN ausblenden' : '▶ Lokaler WLAN-PIN (nur im Heimnetz)'}
               </button>

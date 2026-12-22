@@ -16,6 +16,10 @@ export const PerformanceOverlay: React.FC<Props> = ({ metrics }) => {
 
   return (
     <aside className="perf-overlay" aria-label="Performance Statistiken">
+      <div className="perf-header">
+        <span className={`status-dot ${fpsClass === 'good' ? 'online' : 'warn'}`} />
+        <span>LIVE TELEMETRIE</span>
+      </div>
       <div className="perf-row">
         <span className="perf-key">FPS</span>
         <span className={`perf-val ${fpsClass}`}>

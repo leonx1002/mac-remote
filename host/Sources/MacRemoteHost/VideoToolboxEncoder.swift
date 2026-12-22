@@ -43,10 +43,12 @@ final class VideoToolboxEncoderFactory: NSObject, RTCVideoEncoderFactory {
 
     func createEncoder(_ info: RTCVideoCodecInfo) -> (any RTCVideoEncoder)? {
         if info.name == kRTCVideoCodecH264Name {
-            if hardwareEncodingEnabled {
-                return InstrumentedVideoToolboxH264Encoder(codecInfo: info, telemetry: telemetry)
-            }
-            return SoftwareH264EncoderFallback(codecInfo: info, telemetry: telemetry)
+            return VideoToolboxH264Encoder(
+                codecInfo: info,
+                preferHardware: hardwareEncodingEnabled,
+                lowLatencyMode: lowLatencyMode,
+                telemetry: telemetry
+            )
         }
         return RTCDefaultVideoEncoderFactory().createEncoder(info)
     }
@@ -60,87 +62,31 @@ final class VideoToolboxEncoderFactory: NSObject, RTCVideoEncoderFactory {
     }
 }
 
-/// Wraps WebRTC's native Apple VideoToolbox H.264 encoder (`RTCVideoEncoderH264`)
-/// with per-frame encode latency and FPS instrumentation while preserving zero-copy `CVPixelBuffer` handling.
-final class InstrumentedVideoToolboxH264Encoder: NSObject, RTCVideoEncoder {
-    private let inner: RTCVideoEncoderH264
-    private let telemetry: EncoderTelemetry
-    private let timingLock = NSLock()
-    private var startTimeByRtpTs: [UInt32: UInt64] = [:]
-
-    init(codecInfo: RTCVideoCodecInfo, telemetry: EncoderTelemetry) {
-        self.inner = RTCVideoEncoderH264(codecInfo: codecInfo)
-        self.telemetry = telemetry
-        super.init()
-    }
-
-    func setCallback(_ callback: RTCVideoEncoderCallback?) {
-        inner.setCallback { [weak self] encodedImage, codecSpecificInfo in
-            if let self {
-                let endNs = DispatchTime.now().uptimeNanoseconds
-                let startNs = self.timingLock.withLock { self.startTimeByRtpTs.removeValue(forKey: encodedImage.timeStamp) }
-                if let startNs {
-                    let ms = Double(endNs &- startNs) / 1_000_000.0
-                    self.telemetry.record(encodeMs: ms, hardwareUsed: true)
-                }
-            }
-            return callback?(encodedImage, codecSpecificInfo) ?? false
-        }
-    }
-
-    func startEncode(with settings: RTCVideoEncoderSettings, numberOfCores: Int32) -> Int {
-        timingLock.withLock { startTimeByRtpTs.removeAll() }
-        return inner.startEncode(with: settings, numberOfCores: numberOfCores)
-    }
-
-    func release() -> Int {
-        timingLock.withLock { startTimeByRtpTs.removeAll() }
-        return inner.release()
-    }
-
-    func encode(_ frame: RTCVideoFrame, codecSpecificInfo info: (any RTCCodecSpecificInfo)?, frameTypes: [NSNumber]) -> Int {
-        let rtpTs = UInt32(bitPattern: frame.timeStamp)
-        let nowNs = DispatchTime.now().uptimeNanoseconds
-        timingLock.withLock {
-            if startTimeByRtpTs.count > 64 {
-                startTimeByRtpTs.removeAll()
-            }
-            startTimeByRtpTs[rtpTs] = nowNs
-        }
-        return inner.encode(frame, codecSpecificInfo: info, frameTypes: frameTypes)
-    }
-
-    func setBitrate(_ bitrateKbit: UInt32, framerate: UInt32) -> Int32 {
-        inner.setBitrate(bitrateKbit, framerate: framerate)
-    }
-
-    func implementationName() -> String {
-        inner.implementationName()
-    }
-
-    func scalingSettings() -> RTCVideoEncoderQpThresholds? {
-        nil
-    }
-
-    var resolutionAlignment: Int { inner.resolutionAlignment }
-    var applyAlignmentToAllSimulcastLayers: Bool { inner.applyAlignmentToAllSimulcastLayers }
-    var supportsNativeHandle: Bool { inner.supportsNativeHandle }
-}
-
-/// Optional software-preferred VideoToolbox/fallback wrapper when user explicitly disables hardware encoding.
-private final class SoftwareH264EncoderFallback: NSObject, RTCVideoEncoder {
+/// Direct Apple VideoToolbox H.264 encoder tuned for remote desktop streaming:
+/// - `EnableLowLatencyRateControl` + `MaxFrameDelayCount = 0` + `AllowFrameReordering = false`
+/// - Zero-copy `CVPixelBuffer` path directly from `ScreenCaptureKit` with pooled I420 fallback
+/// - Disabled camera-oriented QP quality scaling (`scalingSettings() -> nil`) so text stays sharp
+private final class VideoToolboxH264Encoder: NSObject, RTCVideoEncoder {
     private let codecInfo: RTCVideoCodecInfo
+    private let preferHardware: Bool
+    private let lowLatencyMode: Bool
     private let telemetry: EncoderTelemetry
+
+    private let lock = NSLock()
     private var callback: RTCVideoEncoderCallback?
     private var session: VTCompressionSession?
+    private var pixelBufferPool: CVPixelBufferPool?
     private var width: Int32 = 0
     private var height: Int32 = 0
-    private var targetBitrateBps: UInt32 = 10_000_000
+    private var targetBitrateBps: UInt32 = 16_000_000
     private var targetFps: UInt32 = 60
-    private let lock = NSLock()
+    private var actualHardwareUsed: Bool = true
+    private var lowLatencyRateControlActive: Bool = false
 
-    init(codecInfo: RTCVideoCodecInfo, telemetry: EncoderTelemetry) {
+    init(codecInfo: RTCVideoCodecInfo, preferHardware: Bool, lowLatencyMode: Bool, telemetry: EncoderTelemetry) {
         self.codecInfo = codecInfo
+        self.preferHardware = preferHardware
+        self.lowLatencyMode = lowLatencyMode
         self.telemetry = telemetry
         super.init()
     }
@@ -156,15 +102,19 @@ private final class SoftwareH264EncoderFallback: NSObject, RTCVideoEncoder {
     }
 
     func startEncode(with settings: RTCVideoEncoderSettings, numberOfCores: Int32) -> Int {
-        lock.lock()
-        width = Int32(settings.width)
-        height = Int32(settings.height)
-        targetBitrateBps = max(800_000, settings.startBitrate * 1000)
-        targetFps = max(15, settings.maxFramerate)
-        let old = session
-        session = nil
-        lock.unlock()
-        if let old { VTCompressionSessionInvalidate(old) }
+        let old: VTCompressionSession? = lock.withLock {
+            width = max(2, Int32(settings.width))
+            height = max(2, Int32(settings.height))
+            targetBitrateBps = max(1_500_000, settings.startBitrate * 1000)
+            targetFps = max(15, min(120, settings.maxFramerate))
+            pixelBufferPool = nil
+            let prev = session
+            session = nil
+            return prev
+        }
+        if let old {
+            VTCompressionSessionInvalidate(old)
+        }
         return createSession()
     }
 
@@ -172,39 +122,72 @@ private final class SoftwareH264EncoderFallback: NSObject, RTCVideoEncoder {
         let old = lock.withLock { () -> VTCompressionSession? in
             let s = session
             session = nil
+            pixelBufferPool = nil
             return s
         }
-        if let old { VTCompressionSessionInvalidate(old) }
+        if let old {
+            VTCompressionSessionInvalidate(old)
+        }
         return 0
     }
 
     func encode(_ frame: RTCVideoFrame, codecSpecificInfo info: (any RTCCodecSpecificInfo)?, frameTypes: [NSNumber]) -> Int {
         let active: VTCompressionSession? = lock.withLock { session }
-        guard let active, let cvBuf = frame.buffer as? RTCCVPixelBuffer else { return -1 }
+        guard let active else {
+            print("[VT] encode skipped: no active session")
+            return -1
+        }
+
+        guard let pixelBuffer = extractOrConvertPixelBuffer(from: frame.buffer) else {
+            print("[VT] encode skipped: extractOrConvertPixelBuffer nil")
+            return -1
+        }
+
         let startPtr = UnsafeMutablePointer<UInt64>.allocate(capacity: 2)
         startPtr[0] = DispatchTime.now().uptimeNanoseconds
         startPtr[1] = UInt64(UInt32(bitPattern: frame.timeStamp))
+
         let forceKey = frameTypes.contains { $0.uintValue == RTCFrameType.videoFrameKey.rawValue }
         let props: CFDictionary? = forceKey ? ([kVTEncodeFrameOptionKey_ForceKeyFrame: true] as CFDictionary) : nil
         let pts = CMTime(value: frame.timeStampNs, timescale: 1_000_000_000)
-        let st = VTCompressionSessionEncodeFrame(active, imageBuffer: cvBuf.pixelBuffer, presentationTimeStamp: pts, duration: .invalid, frameProperties: props, sourceFrameRefcon: startPtr, infoFlagsOut: nil)
-        if st != noErr { startPtr.deallocate() }
+
+        let st = VTCompressionSessionEncodeFrame(
+            active,
+            imageBuffer: pixelBuffer,
+            presentationTimeStamp: pts,
+            duration: .invalid,
+            frameProperties: props,
+            sourceFrameRefcon: startPtr,
+            infoFlagsOut: nil
+        )
+        if st != noErr {
+            print("[VT] VTCompressionSessionEncodeFrame failed: \(st)")
+            startPtr.deallocate()
+            // Re-create session cleanly if hardware encoder session was reset (e.g., GPU switch/sleep)
+            if st == kVTInvalidSessionErr {
+                _ = release()
+                _ = createSession()
+            }
+        }
         return Int(st)
     }
 
     func setBitrate(_ bitrateKbit: UInt32, framerate: UInt32) -> Int32 {
         lock.withLock {
-            targetBitrateBps = max(500_000, bitrateKbit * 1000)
+            targetBitrateBps = max(1_000_000, min(65_000_000, bitrateKbit * 1000))
             targetFps = max(15, min(120, framerate))
             if let s = session {
-                VTSessionSetProperty(s, key: kVTCompressionPropertyKey_AverageBitRate, value: NSNumber(value: targetBitrateBps))
-                VTSessionSetProperty(s, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: NSNumber(value: targetFps))
+                applyRateProperties(to: s, bps: targetBitrateBps, fps: targetFps)
             }
         }
         return 0
     }
 
-    func implementationName() -> String { "VideoToolbox-Software-H264" }
+    func implementationName() -> String {
+        actualHardwareUsed ? "VideoToolbox-LowLatency-HW-H264" : "VideoToolbox-SW-H264"
+    }
+
+    // Returning nil keeps libwebrtc's camera QP scaler from degrading desktop text resolution
     func scalingSettings() -> RTCVideoEncoderQpThresholds? { nil }
     var resolutionAlignment: Int { 2 }
     var applyAlignmentToAllSimulcastLayers: Bool { false }
@@ -213,62 +196,240 @@ private final class SoftwareH264EncoderFallback: NSObject, RTCVideoEncoder {
     private func createSession() -> Int {
         let (w, h, fps, bps) = lock.withLock { (width, height, targetFps, targetBitrateBps) }
         var created: VTCompressionSession?
-        let spec: [CFString: Any] = [kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder: false]
+        var hwUsed = preferHardware
+
         let cb: VTCompressionOutputCallback = { refcon, srcRef, status, _, sb in
             guard let srcRef else { return }
             let ptr = srcRef.assumingMemoryBound(to: UInt64.self)
             let startNs = ptr[0]
             let rtpTs = UInt32(ptr[1])
             ptr.deallocate()
-            guard status == noErr, let sb, let refcon else { return }
-            let enc = Unmanaged<SoftwareH264EncoderFallback>.fromOpaque(refcon).takeUnretainedValue()
+            guard status == noErr, let sb, let refcon else {
+                print("[VT] outputCallback error status=\(status) hasSb=\(sb != nil)")
+                return
+            }
+            let enc = Unmanaged<VideoToolboxH264Encoder>.fromOpaque(refcon).takeUnretainedValue()
             enc.handleSample(sb, startNs: startNs, rtpTs: rtpTs)
         }
-        let st = VTCompressionSessionCreate(allocator: nil, width: max(2, w), height: max(2, h), codecType: kCMVideoCodecType_H264, encoderSpecification: spec as CFDictionary, imageBufferAttributes: nil, compressedDataAllocator: nil, outputCallback: cb, refcon: Unmanaged.passUnretained(self).toOpaque(), compressionSessionOut: &created)
-        guard st == noErr, let s = created else { return Int(st) }
+
+        var specsToTry: [([CFString: Any], Bool, Bool)] = []
+        if preferHardware {
+            if #available(macOS 11.3, *) {
+                specsToTry.append(([
+                    kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder: true,
+                    kVTVideoEncoderSpecification_EnableLowLatencyRateControl: true
+                ], true, true))
+            }
+            specsToTry.append(([kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder: true], true, false))
+        }
+        specsToTry.append(([kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder: false], false, false))
+
+        var lastStatus: OSStatus = -1
+        var lowLatRCUsed = false
+        for (spec, isHW, isLowLatRC) in specsToTry {
+            var candidate: VTCompressionSession?
+            lastStatus = VTCompressionSessionCreate(
+                allocator: nil,
+                width: w,
+                height: h,
+                codecType: kCMVideoCodecType_H264,
+                encoderSpecification: spec as CFDictionary,
+                imageBufferAttributes: nil,
+                compressedDataAllocator: nil,
+                outputCallback: cb,
+                refcon: Unmanaged.passUnretained(self).toOpaque(),
+                compressionSessionOut: &candidate
+            )
+            if lastStatus == noErr, let candidate {
+                created = candidate
+                hwUsed = isHW
+                lowLatRCUsed = isLowLatRC
+                break
+            }
+        }
+
+        guard lastStatus == noErr, let s = created else {
+            print("[VT] createSession FAILED lastStatus=\(lastStatus) w=\(w) h=\(h)")
+            return Int(lastStatus)
+        }
+        print("[VT] createSession OK hw=\(hwUsed) w=\(w) h=\(h) bps=\(bps) fps=\(fps) lowLat=\(lowLatencyMode)")
+
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue)
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse)
-        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_AverageBitRate, value: NSNumber(value: bps))
-        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: NSNumber(value: fps))
-        lock.withLock { session = s }
+        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_MaxFrameDelayCount, value: 0 as CFNumber)
+        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_AllowTemporalCompression, value: kCFBooleanTrue)
+
+        if #available(macOS 11.0, *) {
+            let speedPriority: CFBoolean = lowLatencyMode ? kCFBooleanTrue : kCFBooleanFalse
+            VTSessionSetProperty(s, key: kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality, value: speedPriority)
+        }
+
+        let profileId = codecInfo.parameters["profile-level-id"]?.lowercased() ?? ""
+        if lowLatencyMode || profileId.hasPrefix("42") {
+            VTSessionSetProperty(s, key: kVTCompressionPropertyKey_ProfileLevel, value: kVTProfileLevel_H264_ConstrainedBaseline_AutoLevel)
+            VTSessionSetProperty(s, key: kVTCompressionPropertyKey_H264EntropyMode, value: kVTH264EntropyMode_CAVLC)
+        } else if profileId.hasPrefix("64") {
+            VTSessionSetProperty(s, key: kVTCompressionPropertyKey_ProfileLevel, value: kVTProfileLevel_H264_High_AutoLevel)
+            VTSessionSetProperty(s, key: kVTCompressionPropertyKey_H264EntropyMode, value: kVTH264EntropyMode_CABAC)
+        } else {
+            VTSessionSetProperty(s, key: kVTCompressionPropertyKey_ProfileLevel, value: kVTProfileLevel_H264_Main_AutoLevel)
+            VTSessionSetProperty(s, key: kVTCompressionPropertyKey_H264EntropyMode, value: kVTH264EntropyMode_CABAC)
+        }
+
+        applyRateProperties(to: s, bps: bps, fps: fps, lowLatRC: lowLatRCUsed)
+        VTCompressionSessionPrepareToEncodeFrames(s)
+
+        lock.withLock {
+            session = s
+            actualHardwareUsed = hwUsed
+            lowLatencyRateControlActive = lowLatRCUsed
+        }
         return 0
     }
 
+    private func applyRateProperties(to s: VTCompressionSession, bps: UInt32, fps: UInt32, lowLatRC: Bool? = nil) {
+        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_AverageBitRate, value: NSNumber(value: bps))
+        let isLowLatRC = lowLatRC ?? lowLatencyRateControlActive
+        if !isLowLatRC {
+            // Only apply DataRateLimits when not using Apple's built-in low-latency frame rate control
+            let byteLimitPerSec = Int(max(500_000, bps / 4))
+            VTSessionSetProperty(s, key: kVTCompressionPropertyKey_DataRateLimits, value: [byteLimitPerSec, 1] as CFArray)
+        }
+        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: NSNumber(value: fps))
+        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: NSNumber(value: fps * 4))
+        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, value: NSNumber(value: 4.0))
+    }
+
+    private func extractOrConvertPixelBuffer(from buffer: any RTCVideoFrameBuffer) -> CVPixelBuffer? {
+        if let cvBuf = buffer as? RTCCVPixelBuffer {
+            return cvBuf.pixelBuffer
+        }
+        let i420 = buffer.toI420()
+        let w = Int(i420.width)
+        let h = Int(i420.height)
+        guard w > 0, h > 0 else { return nil }
+
+        var pool = lock.withLock { pixelBufferPool }
+        if pool == nil {
+            let poolAttrs: [CFString: Any] = [kCVPixelBufferPoolMinimumBufferCountKey: 3]
+            let pbAttrs: [CFString: Any] = [
+                kCVPixelBufferPixelFormatTypeKey: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+                kCVPixelBufferWidthKey: w,
+                kCVPixelBufferHeightKey: h,
+                kCVPixelBufferIOSurfacePropertiesKey: [:] as [String: Any]
+            ]
+            var createdPool: CVPixelBufferPool?
+            if CVPixelBufferPoolCreate(nil, poolAttrs as CFDictionary, pbAttrs as CFDictionary, &createdPool) == kCVReturnSuccess {
+                pool = createdPool
+                lock.withLock { pixelBufferPool = createdPool }
+            }
+        }
+
+        var pbOut: CVPixelBuffer?
+        if let pool {
+            CVPixelBufferPoolCreatePixelBuffer(nil, pool, &pbOut)
+        } else {
+            let attrs: [CFString: Any] = [kCVPixelBufferIOSurfacePropertiesKey: [:] as [String: Any]]
+            CVPixelBufferCreate(nil, w, h, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, attrs as CFDictionary, &pbOut)
+        }
+        guard let pb = pbOut else { return nil }
+
+        CVPixelBufferLockBaseAddress(pb, [])
+        defer { CVPixelBufferUnlockBaseAddress(pb, []) }
+
+        if let yDst = CVPixelBufferGetBaseAddressOfPlane(pb, 0)?.assumingMemoryBound(to: UInt8.self) {
+            let yDstStride = CVPixelBufferGetBytesPerRowOfPlane(pb, 0)
+            let ySrc = i420.dataY
+            let ySrcStride = Int(i420.strideY)
+            for row in 0..<h {
+                memcpy(yDst.advanced(by: row * yDstStride), ySrc.advanced(by: row * ySrcStride), w)
+            }
+        }
+        if let uvDst = CVPixelBufferGetBaseAddressOfPlane(pb, 1)?.assumingMemoryBound(to: UInt8.self) {
+            let uvDstStride = CVPixelBufferGetBytesPerRowOfPlane(pb, 1)
+            let uSrc = i420.dataU
+            let vSrc = i420.dataV
+            let uStride = Int(i420.strideU)
+            let vStride = Int(i420.strideV)
+            let halfH = h / 2
+            let halfW = w / 2
+            for row in 0..<halfH {
+                let dRow = uvDst.advanced(by: row * uvDstStride)
+                let uRow = uSrc.advanced(by: row * uStride)
+                let vRow = vSrc.advanced(by: row * vStride)
+                for col in 0..<halfW {
+                    dRow[col * 2] = uRow[col]
+                    dRow[col * 2 + 1] = vRow[col]
+                }
+            }
+        }
+        return pb
+    }
+
     private func handleSample(_ sb: CMSampleBuffer, startNs: UInt64, rtpTs: UInt32) {
-        let ms = Double(DispatchTime.now().uptimeNanoseconds &- startNs) / 1_000_000.0
-        telemetry.record(encodeMs: ms, hardwareUsed: false)
+        let nowNs = DispatchTime.now().uptimeNanoseconds
+        let ms = Double(nowNs &- startNs) / 1_000_000.0
+        let hwUsed = lock.withLock { actualHardwareUsed }
+        telemetry.record(encodeMs: ms, hardwareUsed: hwUsed)
+
         guard let cb = lock.withLock({ callback }) else { return }
+
         var isKey = true
         if let arr = CMSampleBufferGetSampleAttachmentsArray(sb, createIfNecessary: false) as? [[AnyHashable: Any]],
            let first = arr.first, let notSync = first[kCMSampleAttachmentKey_NotSync] as? Bool {
             isKey = !notSync
         }
+
         let out = NSMutableData()
-        let sc: [UInt8] = [0, 0, 0, 1]
+        let startCode: [UInt8] = [0, 0, 0, 1]
         if isKey, let fd = CMSampleBufferGetFormatDescription(sb) {
-            for idx in 0..<2 {
-                var p: UnsafePointer<UInt8>?; var len = 0
-                if CMVideoFormatDescriptionGetH264ParameterSetAtIndex(fd, parameterSetIndex: idx, parameterSetPointerOut: &p, parameterSetSizeOut: &len, parameterSetCountOut: nil, nalUnitHeaderLengthOut: nil) == noErr, let p, len > 0 {
-                    out.append(sc, length: 4); out.append(p, length: len)
+            var paramCount = 0
+            CMVideoFormatDescriptionGetH264ParameterSetAtIndex(fd, parameterSetIndex: 0, parameterSetPointerOut: nil, parameterSetSizeOut: nil, parameterSetCountOut: &paramCount, nalUnitHeaderLengthOut: nil)
+            for idx in 0..<paramCount {
+                var p: UnsafePointer<UInt8>?
+                var len = 0
+                if CMVideoFormatDescriptionGetH264ParameterSetAtIndex(fd, parameterSetIndex: idx, parameterSetPointerOut: &p, parameterSetSizeOut: &len, parameterSetCountOut: nil, nalUnitHeaderLengthOut: nil) == noErr,
+                   let p, len > 0 {
+                    out.append(startCode, length: 4)
+                    out.append(p, length: len)
                 }
             }
         }
+
         guard let bb = CMSampleBufferGetDataBuffer(sb) else { return }
-        var total = 0; var ptr: UnsafeMutablePointer<CChar>?
-        guard CMBlockBufferGetDataPointer(bb, atOffset: 0, lengthAtOffsetOut: nil, totalLengthOut: &total, dataPointerOut: &ptr) == kCMBlockBufferNoErr, let ptr else { return }
+        var total = 0
+        var ptr: UnsafeMutablePointer<CChar>?
+        guard CMBlockBufferGetDataPointer(bb, atOffset: 0, lengthAtOffsetOut: nil, totalLengthOut: &total, dataPointerOut: &ptr) == kCMBlockBufferNoErr,
+              let ptr else { return }
+
         var off = 0
         while off + 4 <= total {
-            var nLenBE: UInt32 = 0; memcpy(&nLenBE, ptr.advanced(by: off), 4)
-            let nLen = Int(CFSwapInt32BigToHost(nLenBE)); off += 4
+            var nLenBE: UInt32 = 0
+            memcpy(&nLenBE, ptr.advanced(by: off), 4)
+            let nLen = Int(CFSwapInt32BigToHost(nLenBE))
+            off += 4
             guard nLen > 0, off + nLen <= total else { break }
-            out.append(sc, length: 4); out.append(ptr.advanced(by: off), length: nLen); off += nLen
+            out.append(startCode, length: 4)
+            out.append(ptr.advanced(by: off), length: nLen)
+            off += nLen
         }
         guard out.length > 0 else { return }
+
+        let (encW, encH) = lock.withLock { (width, height) }
         let img = RTCEncodedImage()
-        img.buffer = out as Data; img.encodedWidth = width; img.encodedHeight = height
-        img.timeStamp = rtpTs; img.frameType = isKey ? .videoFrameKey : .videoFrameDelta
+        img.buffer = out as Data
+        img.encodedWidth = encW
+        img.encodedHeight = encH
+        img.timeStamp = rtpTs
+        img.frameType = isKey ? .videoFrameKey : .videoFrameDelta
         img.contentType = .screenshare
-        let spec = RTCCodecSpecificInfoH264(); spec.packetizationMode = .nonInterleaved
+        img.qp = NSNumber(value: 25)
+        let finishMs = Int64(Date().timeIntervalSince1970 * 1000)
+        img.encodeFinishMs = finishMs
+        img.encodeStartMs = finishMs - Int64(ms.rounded())
+
+        let spec = RTCCodecSpecificInfoH264()
+        spec.packetizationMode = .nonInterleaved
         _ = cb(img, spec)
     }
 }
