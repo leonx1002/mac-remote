@@ -113,11 +113,14 @@ final class CertificateManager {
         }
 
         let kcPath = NSTemporaryDirectory() + "macremote_\(UUID().uuidString).keychain-db"
+        _ = runProcess("/usr/bin/security", ["create-keychain", "-p", "", kcPath])
+        _ = runProcess("/usr/bin/security", ["set-keychain-settings", kcPath])
+        _ = runProcess("/usr/bin/security", ["unlock-keychain", "-p", "", kcPath])
+
         var kc: SecKeychain?
-        let kcPass = "macremote_ephemeral"
-        let kcStatus = SecKeychainCreate(kcPath, UInt32(kcPass.utf8.count), kcPass, false, nil, &kc)
+        let kcStatus = SecKeychainOpen(kcPath, &kc)
         guard kcStatus == errSecSuccess, let kc else {
-            print("[TLS] SecKeychainCreate fehlgeschlagen: \(kcStatus)")
+            print("[TLS] SecKeychainOpen fehlgeschlagen: \(kcStatus)")
             return nil
         }
         self.ephemeralKeychain = kc

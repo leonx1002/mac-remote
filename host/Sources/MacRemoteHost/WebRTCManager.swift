@@ -524,22 +524,20 @@ final class WebRTCManager: NSObject, ScreenCapturerDelegate {
                 var nextKbps = self.adaptiveBitrateKbps
                 var nextScale = self.adaptiveScaleFactor
 
-                let encodeOverloaded = encSnap.encodeTimeMs > 48.0 || (capFps > 25 && encSnap.encodedFps > 0 && encSnap.encodedFps < capFps * 0.65)
-                if packetsLostDelta > 4 || rttMs > 90 || encodeOverloaded {
+                if packetsLostDelta > 4 || rttMs > 85 {
                     nextKbps = max(2_000, Int(Double(nextKbps) * 0.78))
-                    if nextKbps < 4_500 || encSnap.encodeTimeMs > 55.0 {
-                        nextScale = max(0.65, nextScale - 0.15)
+                    if nextKbps < 3_500 && packetsLostDelta > 8 {
+                        nextScale = max(0.75, nextScale - 0.15)
+                    }
+                } else if packetsLostDelta == 0 && rttMs < 45 {
+                    nextKbps = min(maxCeiling, max(nextKbps, Int(Double(nextKbps) * 1.15)))
+                    if nextScale < 1.0 {
+                        nextScale = min(1.0, nextScale + 0.15)
                     }
                 } else if let bwe = availableOutBps, bwe > 0 {
                     let bweKbps = Int(bwe / 1000)
-                    nextKbps = min(maxCeiling, max(2_000, Int(Double(bweKbps) * 0.85)))
-                    if nextKbps > 7_000 && encSnap.encodeTimeMs < 38.0 {
-                        nextScale = min(1.0, nextScale + 0.10)
-                    }
-                } else if packetsLostDelta == 0 && rttMs < 40 {
-                    nextKbps = min(maxCeiling, Int(Double(nextKbps) * 1.12))
-                    if encSnap.encodeTimeMs < 38.0 {
-                        nextScale = min(1.0, nextScale + 0.10)
+                    if bweKbps > nextKbps {
+                        nextKbps = min(maxCeiling, bweKbps)
                     }
                 }
 
@@ -655,6 +653,14 @@ private final class PeerSession: NSObject, RTCPeerConnectionDelegate, RTCDataCha
         let initParams = RTCRtpTransceiverInit()
         initParams.direction = .sendOnly
         initParams.streamIds = ["mac-remote-stream"]
+        let enc = RTCRtpEncodingParameters()
+        enc.isActive = true
+        enc.maxBitrateBps = NSNumber(value: 14_000_000)
+        enc.minBitrateBps = NSNumber(value: 2_000_000)
+        enc.maxFramerate = NSNumber(value: 60)
+        enc.networkPriority = .high
+        enc.bitratePriority = 4.0
+        initParams.sendEncodings = [enc]
         if let transceiver = pc.addTransceiver(with: videoTrack, init: initParams) {
             self.videoSender = transceiver.sender
         }
