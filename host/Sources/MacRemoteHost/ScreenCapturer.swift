@@ -28,10 +28,14 @@ final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
     private var isRunning = false
     private var useSyntheticSource: Bool
     private var syntheticTimer: DispatchSourceTimer?
+    private var keepaliveTimer: DispatchSourceTimer?
     private var syntheticFrameIndex: Int64 = 0
 
     private var currentProfile: CaptureProfile
     private var lastPixelBuffer: CVPixelBuffer?
+    private var lastRealFrameNs: Int64 = 0
+    private var lastDeliveredNs: Int64 = 0
+    private var startupBoostUntilNs: Int64 = 0
     private var frameTimestampsNs: [Int64] = []
     private(set) var captureFps: Double = 0
     private(set) var droppedFrames: Int = 0
@@ -88,10 +92,13 @@ final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         try scStream.addStreamOutput(self, type: .screen, sampleHandlerQueue: videoQueue)
         try await scStream.startCapture()
 
+        let now = Int64(DispatchTime.now().uptimeNanoseconds)
         stateLock.withLock {
             self.stream = scStream
             self.isRunning = true
+            self.startupBoostUntilNs = now &+ 2_500_000_000
         }
+        startKeepaliveLoop()
     }
 
     func reconfigure(profile: CaptureProfile) async {
@@ -137,30 +144,64 @@ final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 
     func stop() async {
-        let (scStream, timer) = stateLock.withLock { () -> (SCStream?, DispatchSourceTimer?) in
+        let (scStream, sTimer, kTimer) = stateLock.withLock { () -> (SCStream?, DispatchSourceTimer?, DispatchSourceTimer?) in
             let s = stream
             stream = nil
             isRunning = false
-            let t = syntheticTimer
+            let st = syntheticTimer
             syntheticTimer = nil
+            let kt = keepaliveTimer
+            keepaliveTimer = nil
             lastPixelBuffer = nil
-            return (s, t)
+            return (s, st, kt)
         }
 
-        timer?.cancel()
+        sTimer?.cancel()
+        kTimer?.cancel()
         if let scStream {
             try? await scStream.stopCapture()
         }
     }
 
-    /// Re-emits the latest captured frame (useful when a new WebRTC client connects on an idle static desktop or requests a PLI keyframe).
+    /// Re-emits the latest captured frame and activates a short 150ms burst window so newly connected WebRTC peers on idle desktops receive steady frames immediately.
     func resendLastFrameIfNeeded() {
-        stateLock.lock()
-        let pb = lastPixelBuffer
-        stateLock.unlock()
-        guard let pb else { return }
         let ts = Int64(DispatchTime.now().uptimeNanoseconds)
+        let pb = stateLock.withLock { () -> CVPixelBuffer? in
+            startupBoostUntilNs = max(startupBoostUntilNs, ts &+ 2_000_000_000)
+            lastDeliveredNs = ts
+            return lastPixelBuffer
+        }
+        guard let pb else { return }
         delegate?.screenCapturer(self, didCapture: pb, timestampNs: ts)
+    }
+
+    private func startKeepaliveLoop() {
+        let timer = DispatchSource.makeTimerSource(queue: videoQueue)
+        timer.schedule(deadline: .now() + .milliseconds(150), repeating: .milliseconds(150))
+        let prev = stateLock.withLock { () -> DispatchSourceTimer? in
+            let old = keepaliveTimer
+            keepaliveTimer = timer
+            return old
+        }
+        prev?.cancel()
+
+        timer.setEventHandler { [weak self] in
+            guard let self else { return }
+            let now = Int64(DispatchTime.now().uptimeNanoseconds)
+            let pbToSend: CVPixelBuffer? = self.stateLock.withLock {
+                guard self.isRunning, let pb = self.lastPixelBuffer else { return nil }
+                let sinceDeliveredMs = (now &- self.lastDeliveredNs) / 1_000_000
+                let inBoost = now < self.startupBoostUntilNs
+                let thresholdMs: Int64 = inBoost ? 140 : 480
+                guard sinceDeliveredMs >= thresholdMs else { return nil }
+                self.lastDeliveredNs = now
+                return pb
+            }
+            if let pb = pbToSend {
+                self.delegate?.screenCapturer(self, didCapture: pb, timestampNs: now)
+            }
+        }
+        timer.resume()
     }
 
     private func makeStreamConfig(for profile: CaptureProfile) -> SCStreamConfiguration {
@@ -197,6 +238,8 @@ final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
 
         stateLock.lock()
         lastPixelBuffer = pixelBuffer
+        lastRealFrameNs = ts
+        lastDeliveredNs = ts
         frameTimestampsNs.append(ts)
         let cutoff = ts - 1_000_000_000
         frameTimestampsNs.removeAll { $0 < cutoff }

@@ -35,20 +35,29 @@ final class VideoToolboxEncoderFactory: NSObject, RTCVideoEncoderFactory {
     var hardwareEncodingEnabled: Bool = true
     var lowLatencyMode: Bool = true
     var telemetry: EncoderTelemetry
+    private let activeLock = NSLock()
+    private weak var activeEncoder: VideoToolboxH264Encoder?
 
     init(telemetry: EncoderTelemetry) {
         self.telemetry = telemetry
         super.init()
     }
 
+    func requestKeyframe() {
+        let enc = activeLock.withLock { activeEncoder }
+        enc?.requestNextKeyframe()
+    }
+
     func createEncoder(_ info: RTCVideoCodecInfo) -> (any RTCVideoEncoder)? {
         if info.name == kRTCVideoCodecH264Name {
-            return VideoToolboxH264Encoder(
+            let enc = VideoToolboxH264Encoder(
                 codecInfo: info,
                 preferHardware: hardwareEncodingEnabled,
                 lowLatencyMode: lowLatencyMode,
                 telemetry: telemetry
             )
+            activeLock.withLock { activeEncoder = enc }
+            return enc
         }
         return RTCDefaultVideoEncoderFactory().createEncoder(info)
     }
@@ -82,6 +91,7 @@ private final class VideoToolboxH264Encoder: NSObject, RTCVideoEncoder {
     private var targetFps: UInt32 = 60
     private var actualHardwareUsed: Bool = true
     private var lowLatencyRateControlActive: Bool = false
+    private var pendingForceKeyframe: Bool = true
 
     init(codecInfo: RTCVideoCodecInfo, preferHardware: Bool, lowLatencyMode: Bool, telemetry: EncoderTelemetry) {
         self.codecInfo = codecInfo
@@ -95,6 +105,10 @@ private final class VideoToolboxH264Encoder: NSObject, RTCVideoEncoder {
         if let s = session {
             VTCompressionSessionInvalidate(s)
         }
+    }
+
+    func requestNextKeyframe() {
+        lock.withLock { pendingForceKeyframe = true }
     }
 
     func setCallback(_ callback: RTCVideoEncoderCallback?) {
@@ -147,7 +161,12 @@ private final class VideoToolboxH264Encoder: NSObject, RTCVideoEncoder {
         startPtr[0] = DispatchTime.now().uptimeNanoseconds
         startPtr[1] = UInt64(UInt32(bitPattern: frame.timeStamp))
 
-        let forceKey = frameTypes.contains { $0.uintValue == RTCFrameType.videoFrameKey.rawValue }
+        let forceRequested: Bool = lock.withLock {
+            let f = pendingForceKeyframe
+            pendingForceKeyframe = false
+            return f
+        }
+        let forceKey = forceRequested || frameTypes.contains { $0.uintValue == RTCFrameType.videoFrameKey.rawValue }
         let props: CFDictionary? = forceKey ? ([kVTEncodeFrameOptionKey_ForceKeyFrame: true] as CFDictionary) : nil
         let pts = CMTime(value: frame.timeStampNs, timescale: 1_000_000_000)
 
@@ -265,7 +284,7 @@ private final class VideoToolboxH264Encoder: NSObject, RTCVideoEncoder {
         }
 
         let profileId = codecInfo.parameters["profile-level-id"]?.lowercased() ?? ""
-        if lowLatencyMode || profileId.hasPrefix("42") {
+        if profileId.hasPrefix("42") {
             VTSessionSetProperty(s, key: kVTCompressionPropertyKey_ProfileLevel, value: kVTProfileLevel_H264_ConstrainedBaseline_AutoLevel)
             VTSessionSetProperty(s, key: kVTCompressionPropertyKey_H264EntropyMode, value: kVTH264EntropyMode_CAVLC)
         } else if profileId.hasPrefix("64") {
@@ -424,9 +443,6 @@ private final class VideoToolboxH264Encoder: NSObject, RTCVideoEncoder {
         img.frameType = isKey ? .videoFrameKey : .videoFrameDelta
         img.contentType = .screenshare
         img.qp = NSNumber(value: 25)
-        let finishMs = Int64(Date().timeIntervalSince1970 * 1000)
-        img.encodeFinishMs = finishMs
-        img.encodeStartMs = finishMs - Int64(ms.rounded())
 
         let spec = RTCCodecSpecificInfoH264()
         spec.packetizationMode = .nonInterleaved

@@ -105,7 +105,18 @@ export const RemoteStage: React.FC<Props> = ({
     if (!video || !stream) return;
     video.srcObject = stream;
     video.play().catch(() => undefined);
-  }, [stream]);
+
+    // Ensure WebRTC delivers a keyframe if desktop is idle on initial connect (especially on Safari/Tailscale)
+    const timer = window.setInterval(() => {
+      if (video.videoWidth > 0 && video.readyState >= 2) {
+        window.clearInterval(timer);
+        return;
+      }
+      sendControlMessage({ type: 'request_keyframe' });
+      video.play().catch(() => undefined);
+    }, 600);
+    return () => window.clearInterval(timer);
+  }, [stream, sendControlMessage]);
 
   // Keep screen awake during streaming where supported
   useEffect(() => {
@@ -481,6 +492,8 @@ export const RemoteStage: React.FC<Props> = ({
           playsInline
           muted
           disablePictureInPicture
+          onLoadedMetadata={() => videoRef.current?.play().catch(() => undefined)}
+          onCanPlay={() => videoRef.current?.play().catch(() => undefined)}
           onContextMenu={(e) => e.preventDefault()}
           onPointerMove={handlePointerMove}
           onPointerDown={handlePointerDown}

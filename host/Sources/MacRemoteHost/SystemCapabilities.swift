@@ -210,6 +210,9 @@ final class SystemCapabilities {
         return status == noErr
     }
 
+    private static let cachedHardwareH264: Bool = probeHardwareEncoder(codecType: kCMVideoCodecType_H264)
+    private static let cachedHardwareHevc: Bool = probeHardwareEncoder(codecType: kCMVideoCodecType_HEVC)
+
     static func buildCapabilities() -> HostCapabilitiesPayload {
         let displays = queryDisplays()
         let mainDisplay = displays.first(where: { $0.isMain }) ?? displays.first
@@ -229,8 +232,8 @@ final class SystemCapabilities {
             supportedResolutions: resolutions,
             supportedFps: fpsOptions,
             maxRefreshRateHz: maxHz,
-            hardwareH264: probeHardwareEncoder(codecType: kCMVideoCodecType_H264),
-            hardwareHevc: probeHardwareEncoder(codecType: kCMVideoCodecType_HEVC),
+            hardwareH264: cachedHardwareH264,
+            hardwareHevc: cachedHardwareHevc,
             // WebRTC M159 binary framework does not register H265 RTP payload types in SDP
             hevcWebRtcSupported: false,
             displays: displays

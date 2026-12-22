@@ -232,6 +232,7 @@ final class WebRTCManager: NSObject, ScreenCapturerDelegate {
             clientIP: clientIP,
             inputInjector: inputInjector,
             capturer: capturer,
+            encoderFactory: encoderFactory,
             sendSignal: sendSignal,
             onConfigUpdate: { [weak self] nextConfig in
                 self?.applyStreamConfig(nextConfig, clientCaps: nil)
@@ -278,7 +279,7 @@ final class WebRTCManager: NSObject, ScreenCapturerDelegate {
             }
         }
 
-        session.createAndSendOffer()
+        session.createAndSendOffer(preferBaseline: config.streamingMode == "low-latency" || config.profile == "gaming")
         applyBitrateParametersToAllPeers()
     }
 
@@ -619,6 +620,7 @@ private final class PeerSession: NSObject, RTCPeerConnectionDelegate, RTCDataCha
 
     private let inputInjector: InputInjector
     private let capturer: ScreenCapturer
+    private let encoderFactory: VideoToolboxEncoderFactory
     let sendSignal: ([String: Any]) -> Void
     private let onConfigUpdate: (StreamConfigPayload) -> Void
     private let onClosed: (String) -> Void
@@ -640,6 +642,7 @@ private final class PeerSession: NSObject, RTCPeerConnectionDelegate, RTCDataCha
         clientIP: String,
         inputInjector: InputInjector,
         capturer: ScreenCapturer,
+        encoderFactory: VideoToolboxEncoderFactory,
         sendSignal: @escaping ([String: Any]) -> Void,
         onConfigUpdate: @escaping (StreamConfigPayload) -> Void,
         onClosed: @escaping (String) -> Void
@@ -650,6 +653,7 @@ private final class PeerSession: NSObject, RTCPeerConnectionDelegate, RTCDataCha
         self.clientIP = clientIP
         self.inputInjector = inputInjector
         self.capturer = capturer
+        self.encoderFactory = encoderFactory
         self.sendSignal = sendSignal
         self.onConfigUpdate = onConfigUpdate
         self.onClosed = onClosed
@@ -692,7 +696,7 @@ private final class PeerSession: NSObject, RTCPeerConnectionDelegate, RTCDataCha
         }
     }
 
-    func createAndSendOffer() {
+    func createAndSendOffer(preferBaseline: Bool) {
         guard let pc = peerConnection else { return }
         let constraints = RTCMediaConstraints(mandatoryConstraints: nil, optionalConstraints: nil)
         pc.offer(for: constraints) { [weak self, weak pc] sdp, error in
@@ -701,7 +705,7 @@ private final class PeerSession: NSObject, RTCPeerConnectionDelegate, RTCDataCha
                 return
             }
             // Prioritize H.264 in m=video if available
-            let tunedSdp = Self.preferH264InSdp(sdp.sdp)
+            let tunedSdp = Self.preferH264InSdp(sdp.sdp, preferBaseline: preferBaseline)
             let localDesc = RTCSessionDescription(type: .offer, sdp: tunedSdp)
             pc.setLocalDescription(localDesc) { [weak self] setErr in
                 if let setErr {
@@ -808,9 +812,11 @@ private final class PeerSession: NSObject, RTCPeerConnectionDelegate, RTCDataCha
         peerConnection = nil
     }
 
-    private static func preferH264InSdp(_ sdp: String) -> String {
+    private static func preferH264InSdp(_ sdp: String, preferBaseline: Bool) -> String {
         var lines = sdp.components(separatedBy: "\r\n")
         var h264Pts: [String] = []
+        var baselinePts: [String] = []
+        var highMainPts: [String] = []
         var rtxMap: [String: String] = [:]
 
         for line in lines {
@@ -828,11 +834,23 @@ private final class PeerSession: NSObject, RTCPeerConnectionDelegate, RTCDataCha
         }
         guard !h264Pts.isEmpty else { return sdp }
 
+        for line in lines where line.hasPrefix("a=fmtp:") {
+            let pt = String(line.dropFirst("a=fmtp:".count).split(separator: " ").first ?? "")
+            guard h264Pts.contains(pt) else { continue }
+            if line.contains("profile-level-id=42") {
+                baselinePts.append(pt)
+            } else {
+                highMainPts.append(pt)
+            }
+        }
+        let orderedH264 = preferBaseline ? (baselinePts + highMainPts) : (highMainPts + baselinePts)
+        let finalH264Order = orderedH264.isEmpty ? h264Pts : orderedH264
+
         for i in lines.indices {
             if lines[i].hasPrefix("a=fmtp:") {
                 let pt = String(lines[i].dropFirst("a=fmtp:".count).split(separator: " ").first ?? "")
                 if h264Pts.contains(pt) && !lines[i].contains("x-google-start-bitrate") {
-                    lines[i] += ";x-google-min-bitrate=2500;x-google-start-bitrate=12000;x-google-max-bitrate=45000"
+                    lines[i] += ";x-google-min-bitrate=2000;x-google-start-bitrate=8000;x-google-max-bitrate=40000"
                 }
             } else if lines[i].hasPrefix("m=video ") {
                 let comps = lines[i].split(separator: " ").map(String.init)
@@ -840,7 +858,7 @@ private final class PeerSession: NSObject, RTCPeerConnectionDelegate, RTCDataCha
                 let header = comps[0...2]
                 let allPts = Array(comps[3...])
                 var prioritized: [String] = []
-                for pt in h264Pts where allPts.contains(pt) {
+                for pt in finalH264Order where allPts.contains(pt) {
                     prioritized.append(pt)
                     if let rtx = rtxMap[pt], allPts.contains(rtx) {
                         prioritized.append(rtx)
@@ -871,6 +889,7 @@ private final class PeerSession: NSObject, RTCPeerConnectionDelegate, RTCDataCha
         case .connected, .completed:
             stateLabel = "Verbunden"
             DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(80)) { [weak self] in
+                self?.encoderFactory.requestKeyframe()
                 self?.capturer.resendLastFrameIfNeeded()
             }
         case .disconnected:
@@ -897,6 +916,7 @@ private final class PeerSession: NSObject, RTCPeerConnectionDelegate, RTCDataCha
     // MARK: - RTCDataChannelDelegate
     func dataChannelDidChangeState(_ dataChannel: RTCDataChannel) {
         if dataChannel.readyState == .open && dataChannel.label == "control" {
+            encoderFactory.requestKeyframe()
             capturer.resendLastFrameIfNeeded()
         }
     }
@@ -948,6 +968,7 @@ private final class PeerSession: NSObject, RTCPeerConnectionDelegate, RTCDataCha
             inputInjector.releaseAll()
 
         case "request_keyframe":
+            encoderFactory.requestKeyframe()
             capturer.resendLastFrameIfNeeded()
 
         case "clipboard_set":
