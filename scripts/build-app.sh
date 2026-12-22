@@ -73,7 +73,17 @@ cat > "$APP_DIR/Contents/Info.plist" <<'PLIST'
 </plist>
 PLIST
 
-echo "[4/4] Bundle signieren (ad-hoc)..."
-codesign --force --deep --sign - --identifier com.macremote.host "$APP_DIR"
+echo "[4/4] Bundle signieren..."
+SIGN_ID="${MAC_REMOTE_SIGN_IDENTITY:-}"
+if [ -z "$SIGN_ID" ]; then
+  SIGN_ID="$(security find-identity -v -p codesigning 2>/dev/null | awk -F'"' '/Apple Development|Developer ID Application/{print $2; exit}')"
+fi
+if [ -n "$SIGN_ID" ]; then
+  echo "Nutze Signing-Zertifikat: $SIGN_ID (TCC-Berechtigungen bleiben über Rebuilds erhalten)"
+  codesign --force --deep --sign "$SIGN_ID" --identifier com.macremote.host "$APP_DIR"
+else
+  echo "Kein Apple-Zertifikat gefunden — nutze ad-hoc Signatur"
+  codesign --force --deep --sign - --identifier com.macremote.host "$APP_DIR"
+fi
 
 echo "Fertig: $APP_DIR"
