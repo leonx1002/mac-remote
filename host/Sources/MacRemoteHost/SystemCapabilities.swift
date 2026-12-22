@@ -101,6 +101,24 @@ final class SystemCapabilities {
         }
     }
 
+    /// Clears stale macOS TCC entries (e.g. after updating/reinstalling an ad-hoc signed bundle)
+    /// and re-triggers clean permission prompts.
+    static func resetPermissionsForReinstall() {
+        let bundleId = Bundle.main.bundleIdentifier ?? "com.macremote.host"
+        for service in ["ScreenCapture", "Accessibility"] {
+            let task = Process()
+            task.executableURL = URL(fileURLWithPath: "/usr/bin/tccutil")
+            task.arguments = ["reset", service, bundleId]
+            task.standardOutput = Pipe()
+            task.standardError = Pipe()
+            try? task.run()
+            task.waitUntilExit()
+        }
+        requestScreenRecording()
+        requestAccessibilityPrompt()
+        openPrivacyPane("Privacy_ScreenCapture")
+    }
+
     static func activeLANIPv4Addresses() -> [String] {
         var addresses: [String] = []
         var ifaddr: UnsafeMutablePointer<ifaddrs>?

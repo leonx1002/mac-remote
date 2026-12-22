@@ -173,6 +173,17 @@ final class HostAppState: ObservableObject, WebRTCManagerObserver {
         return img
     }
 
+    func relaunchApp() {
+        let appURL = Bundle.main.bundleURL
+        let task = Process()
+        task.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+        task.arguments = ["-n", appURL.path]
+        try? task.run()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+            NSApp.terminate(nil)
+        }
+    }
+
     // MARK: - WebRTCManagerObserver
     func webRTCManagerDidUpdateSessions(_ sessions: [ActiveClientSessionInfo]) {
         DispatchQueue.main.async {
@@ -324,6 +335,21 @@ struct HostControlView: View {
                             SystemCapabilities.openPrivacyPane("Privacy_Accessibility")
                         }
                     }
+                }
+                Divider().padding(.vertical, 2)
+                HStack(spacing: 8) {
+                    Text("Nach Update / Neuinstallation:")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Button("Berechtigungen reparieren") {
+                        SystemCapabilities.resetPermissionsForReinstall()
+                    }
+                    .controlSize(.small)
+                    Button("App neu starten") {
+                        state.relaunchApp()
+                    }
+                    .controlSize(.small)
                 }
             }
             .padding(12)

@@ -108,6 +108,8 @@ Im Stream kannst du oben rechts das erweiterte **Performance-Dashboard** einblen
 
 ## 6. Häufige Fragen (FAQ)
 
+- **Nach einer Neuinstallation / einem Update funktionieren die Berechtigungen trotz gesetztem Haken nicht?**
+  macOS merkt sich Berechtigungen anhand der App-Signatur; bei einem Update kann der alte Eintrag hängen bleiben. Klicke im **Mac Remote**-Fenster unter *macOS Berechtigungen* einfach auf **„Berechtigungen reparieren“**, aktiviere die beiden Schalter erneut und klicke auf **„App neu starten“**.
 - **Ich sehe nur einen schwarzen Bildschirm?**
   Prüfe unter **Systemeinstellungen → Datenschutz & Sicherheit → Bildschirmaufnahme**, ob `Mac Remote` aktiviert ist, und starte die App einmal neu.
 - **Maus oder Tastatur reagieren nicht?**
