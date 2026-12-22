@@ -15,10 +15,17 @@ if [ ! -d "node_modules" ]; then
 fi
 npm run build
 
-echo "[2/4] macOS Host kompilieren ($BUILD_CONFIG)..."
+echo "[2/4] macOS Host kompilieren ($BUILD_CONFIG, Universal arm64 + x86_64)..."
 cd "$HOST_DIR"
-swift build -c "$BUILD_CONFIG"
-BIN_PATH="$HOST_DIR/.build/$BUILD_CONFIG/MacRemoteHost"
+UNIVERSAL="${MAC_REMOTE_UNIVERSAL:-1}"
+CAPITALIZED_CONFIG="$(tr '[:lower:]' '[:upper:]' <<< "${BUILD_CONFIG:0:1}")${BUILD_CONFIG:1}"
+if [ "$UNIVERSAL" = "1" ]; then
+  swift build -c "$BUILD_CONFIG" --arch arm64 --arch x86_64
+  BIN_PATH="$HOST_DIR/.build/apple/Products/$CAPITALIZED_CONFIG/MacRemoteHost"
+else
+  swift build -c "$BUILD_CONFIG"
+  BIN_PATH="$HOST_DIR/.build/$BUILD_CONFIG/MacRemoteHost"
+fi
 WEBRTC_FW="$HOST_DIR/.build/artifacts/webrtc/WebRTC/WebRTC.xcframework/macos-x86_64_arm64/WebRTC.framework"
 
 if [ ! -x "$BIN_PATH" ]; then
@@ -58,11 +65,11 @@ cat > "$APP_DIR/Contents/Info.plist" <<'PLIST'
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
-  <string>1.0.0</string>
+  <string>2.0.0</string>
   <key>CFBundleVersion</key>
-  <string>1</string>
+  <string>2</string>
   <key>LSMinimumSystemVersion</key>
-  <string>14.0</string>
+  <string>13.0</string>
   <key>NSHighResolutionCapable</key>
   <true/>
   <key>NSLocalNetworkUsageDescription</key>
@@ -75,14 +82,16 @@ PLIST
 
 echo "[4/4] Bundle signieren..."
 SIGN_ID="${MAC_REMOTE_SIGN_IDENTITY:-}"
-if [ -z "$SIGN_ID" ]; then
+if [ "${MAC_REMOTE_ADHOC:-0}" = "1" ]; then
+  SIGN_ID=""
+elif [ -z "$SIGN_ID" ]; then
   SIGN_ID="$(security find-identity -v -p codesigning 2>/dev/null | awk -F'"' '/Apple Development|Developer ID Application/{print $2; exit}')"
 fi
 if [ -n "$SIGN_ID" ]; then
   echo "Nutze Signing-Zertifikat: $SIGN_ID (TCC-Berechtigungen bleiben über Rebuilds erhalten)"
   codesign --force --deep --sign "$SIGN_ID" --identifier com.macremote.host "$APP_DIR"
 else
-  echo "Kein Apple-Zertifikat gefunden — nutze ad-hoc Signatur"
+  echo "Nutze ad-hoc Signatur (für universelle Weitergabe)"
   codesign --force --deep --sign - --identifier com.macremote.host "$APP_DIR"
 fi
 

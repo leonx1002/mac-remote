@@ -11,7 +11,7 @@ const CHROME_BIN = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome
 const HTTP_PORT = 18080;
 const HTTPS_PORT = 18443;
 const CDP_PORT = 19222;
-const TEST_USER = 'martin@test.local';
+const TEST_USER = 'admin@example.local';
 const TEST_PASS = 'MacRemote2026!';
 const TEST_PIN = '654321';
 

@@ -4,7 +4,7 @@ import PackageDescription
 let package = Package(
     name: "MacRemoteHost",
     platforms: [
-        .macOS(.v14)
+        .macOS(.v13)
     ],
     products: [
         .executable(name: "MacRemoteHost", targets: ["MacRemoteHost"])

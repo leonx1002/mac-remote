@@ -1,99 +1,137 @@
-# Mac Remote – High-Performance Remote Desktop
+# Mac Remote – High-Performance Remote Desktop für macOS
 
-Mac Remote streamt deinen macOS-Bildschirm hardwarebeschleunigt über **ScreenCaptureKit + VideoToolbox + WebRTC** mit minimaler Latenz direkt in jeden modernen Browser (iPad, iPhone PWA, Windows, Mac).
-
----
-
-## Schnellstart (in 3 Schritten)
-
-### 1. Voraussetzungen prüfen
-- macOS 14 Sonoma oder neuer (getestet auf macOS 15 Sequoia, Intel MacBook Pro 2018 & Apple Silicon)
-- Xcode / Xcode Command Line Tools (`swift --version`)
-- Node.js 20+ & npm (`node -v`)
-
-### 2. Bauen & Starten (ein einziger Befehl)
-```bash
-./start.sh
-```
-Beim ersten Start baut `./start.sh`:
-1. Den React + TypeScript + Vite PWA-Client (`web/dist`)
-2. Den nativen Swift-Host (`host/`) inkl. `MacRemote.app`
-
-Danach startet **Mac Remote Host** und zeigt sowohl im Terminal als auch im nativen macOS-Fenster:
-- Die lokale Webadresse (z. B. `http://192.168.x.x:8080` und `https://192.168.x.x:8443`)
-- Einen 6-stelligen **Pairing-PIN** und einen **QR-Code**
-
-### 3. Mit dem iPad / Browser verbinden
-1. Öffne die angezeigte Adresse im Safari (oder Chrome/Edge) auf deinem iPad, iPhone oder Laptop.
-2. Gib den 6-stelligen PIN ein (oder scanne den QR-Code vom Mac-Fenster).
-3. Erteile beim ersten Mal auf dem Mac die macOS-Berechtigungen:
-   - **Systemeinstellungen → Datenschutz & Sicherheit → Bildschirmaufnahme** (`Mac Remote`)
-   - **Systemeinstellungen → Datenschutz & Sicherheit → Bedienungshilfen** (`Mac Remote`)
+Steuere deinen Mac von überall mit extrem niedriger Latenz, Hardware-Video-Encoding (**ScreenCaptureKit + VideoToolbox + WebRTC**) und modernem Browser-Client (iPad, iPhone, Windows, Linux, Mac) — **ohne Client-Software auf fremden Geräten**.
 
 ---
 
-## Als PWA auf iPad & iPhone installieren („Zum Home-Bildschirm“)
+## 1. Download (Einzelne Mac-App, Universal für Apple Silicon & Intel)
 
-1. Öffne zunächst die HTTP-Adresse (`http://<mac-ip>:8080`) auf dem iPad/iPhone.
-2. Tippe im blauen Hinweisbanner auf **„Zertifikat laden“** (`/api/ca.cer`).
-3. Gehe auf dem iPad/iPhone zu **Einstellungen → Geladenes Profil → Mac Remote Local CA → Installieren**.
-4. Aktiviere unter **Einstellungen → Allgemein → Info → Zertifikatsvertrauenseinstellungen** den Schalter für **Mac Remote Local CA**.
-5. Öffne nun die HTTPS-Adresse (`https://<mac-ip>:8443`) in Safari → **Teilen → Zum Home-Bildschirm**.
+> **[MacRemote.app herunterladen (Universal: M1/M2/M3/M4 & Intel, macOS 13+)](https://github.com/leonx1002/mac-remote/releases/latest/download/MacRemote-macOS-Universal.zip)**
 
-Dadurch laufen Service Worker, Vollbildmodus ohne Safari-Leiste und sichere `wss://`-Signalisierung wie eine native App.
+*(Alle Releases findest du auch unter [GitHub Releases](https://github.com/leonx1002/mac-remote/releases).)*
 
----
-
-## Architektur & technische Entscheidungen
-
-| Komponente | Umsetzung | Begründung |
-|---|---|---|
-| **Bildschirmaufnahme** | Apple `ScreenCaptureKit` (`SCStream`) | Direkte GPU-Skalierung (`scalesToFit`), NV12-Ausgabe (`kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange`), `queueDepth = 3` ohne Zwischenpuffer |
-| **Video-Encoding** | `VideoToolbox` (`VTCompressionSession`) | Hardwarebeschleunigtes H.264 über Intel Quick Sync (MacBook Pro 2018), `RealTime = true`, `AllowFrameReordering = false` (0 B-Frames = minimale Latenz), Burst-Begrenzung (`DataRateLimits`) |
-| **Streaming-Transport** | WebRTC (`WebRTC.xcframework` M159) | Natives ICE/STUN/TURN, DTLS-SRTP-Verschlüsselung, GCC-Bandbreitenschätzung, `playoutDelayHint = 0` im Browser |
-| **Eingabe-Transport** | Dual-DataChannel (`input` + `control`) | `input`: ungeordnet/unzuverlässig (`maxRetransmits: 0`) mit kompakten Binärpaketen (10 Bytes) für Maus/Scroll ohne Head-of-Line-Blocking; `control`: geordnet/zuverlässig für Tastatur, Unicode-Text & Host-Telemetrie |
-| **Webserver & Signalisierung** | Apple `Network.framework` (`NWListener`) + Bonjour `_macremote._tcp` | HTTP/HTTPS + RFC-6455 WebSocket ohne externe Server-Laufzeit, automatische lokale CA- & SAN-Zertifikatserzeugung |
+### Systemvoraussetzungen
+- **Host-Mac**: Jeder Mac mit **macOS 13 Ventura, 14 Sonoma, 15 Sequoia oder neuer** (Universal Binary: läuft nativ auf **Apple Silicon** und **Intel**-Macs).
+- **Client-Gerät**: Jeder moderne Browser (Safari auf iPadOS/iOS, Chrome, Edge, Firefox) — **keine Installation nötig**.
+- **Sauberer Auslieferungszustand**: Die App enthält **keinerlei vorinstallierte Zugangsdaten, Zertifikate oder Einstellungen**. Alle Daten werden erst beim ersten Start lokal auf deinem eigenen Mac unter `~/.macremote/` erstellt.
 
 ---
 
-## Steuerung
+## 2. Installation & erster Start (Schritt für Schritt)
 
-### iPad & iPhone
+### Schritt 1: App installieren
+1. Lade [`MacRemote-macOS-Universal.zip`](https://github.com/leonx1002/mac-remote/releases/latest/download/MacRemote-macOS-Universal.zip) herunter und entpacke die ZIP-Datei (Doppelklick im Finder).
+2. Ziehe **`MacRemote.app`** in deinen Ordner **`Programme`**.
+
+### Schritt 2: Beim ersten Öffnen (Gatekeeper-Hinweis)
+Da die kostenlose Open-Source-App nicht über den kostenpflichtigen Mac App Store notarisiert ist, zeigt macOS beim allerersten Start eventuell eine Sicherheitsmeldung an:
+1. Klicke mit der **rechten Maustaste** (oder `Ctrl` + Klick) auf `MacRemote.app` → **„Öffnen“** → erneut **„Öffnen“**.
+2. Falls macOS das Öffnen trotzdem blockiert: Öffne **Systemeinstellungen → Datenschutz & Sicherheit**, scrolle ganz nach unten und klicke bei *„MacRemote wurde blockiert“* auf **„Dennoch öffnen“**.
+   *(Alternativ im Terminal: `xattr -cr /Applications/MacRemote.app`)*
+
+### Schritt 3: macOS-Berechtigungen erteilen
+Damit Mac Remote deinen Bildschirm streamen und Maus/Tastatur steuern darf, fragt macOS nach zwei Berechtigungen:
+1. **Systemeinstellungen → Datenschutz & Sicherheit → Bildschirmaufnahme** → **`Mac Remote`** aktivieren.
+2. **Systemeinstellungen → Datenschutz & Sicherheit → Bedienungshilfen** → **`Mac Remote`** aktivieren.
+
+Danach siehst du im **Mac Remote**-Fenster:
+- den Status deiner Berechtigungen,
+- die lokalen Webadressen (z. B. `http://192.168.x.x:8080` und `https://192.168.x.x:8443`),
+- den Status von **Tailscale / Fernzugriff** (optional für Zugriff außerhalb des WLANs).
+
+---
+
+## 3. Ersteinrichtung im Browser (Account & Apple Passkey)
+
+1. Öffne die im Mac-Fenster angezeigte Adresse (z. B. `http://localhost:8080` oder `https://<mac-ip>:8443`) im Browser.
+2. **Konto anlegen**: Beim allerersten Aufruf erscheint der Einrichtungsbildschirm. Vergib dort deinen **Benutzernamen / E-Mail** und ein starkes **Passwort** (wird serverseitig mit **Argon2id** gehasht gespeichert).
+3. **Optional – Apple Passkey (2-Faktor-Anmeldung per iPhone QR-Code)**:
+   - Melde dich über eine HTTPS-Domain (z. B. über Tailscale Funnel) an.
+   - Öffne in der App **„Konto & Passkeys“ → „Passkey hinzufügen“**.
+   - Scanne den QR-Code auf dem Bildschirm mit deinem **iPhone** und bestätige mit **Face ID**.
+   - Ab sofort kannst du dich von **jedem fremden Laptop** (z. B. in der Schule/Uni) mit Passwort + iPhone-QR-Code anmelden — **ohne dass auf deinem Mac zu Hause etwas bestätigt werden muss**!
+
+---
+
+## 4. Zugriff im WLAN vs. Zugriff von überall
+
+### A) Im lokalen WLAN (Zuhause)
+- Öffne einfach die im Mac-Fenster angezeigte lokale Adresse auf deinem iPad, iPhone oder Laptop.
+- **Tipp für iPad & iPhone (Als App installieren / PWA)**:
+  1. Öffne `http://<mac-ip>:8080` in Safari und tippe im Banner auf **„Zertifikat laden“** (`/api/ca.cer`).
+  2. Installiere das Profil unter **Einstellungen → Geladenes Profil** und aktiviere es unter **Einstellungen → Allgemein → Info → Zertifikatsvertrauenseinstellungen**.
+  3. Öffne `https://<mac-ip>:8443` in Safari → **Teilen → Zum Home-Bildschirm**.
+
+### B) Zugriff von überall (Schule, Uni, Hotel – ohne offene Router-Ports)
+Für wechselnde fremde Laptops empfehlen wir **Tailscale Funnel**. Auf dem fremden Laptop muss **nichts** installiert werden:
+1. Installiere [Tailscale](https://tailscale.com/download/mac) einmalig auf deinem Mac zu Hause und melde dich an.
+2. Aktiviere im Tailscale-Admin-Panel unter **DNS** sowohl **MagicDNS** als auch **HTTPS Certificates**.
+3. Führe auf deinem Mac einmalig im Terminal aus:
+   ```bash
+   tailscale funnel --bg 8080
+   ```
+4. Tailscale gibt dir eine persönliche HTTPS-Adresse wie `https://dein-mac.tailnet.ts.net`.
+5. Diese Adresse kannst du auf **jedem beliebigen Browser weltweit** öffnen — geschützt durch **HTTPS + Argon2id-Passwort + Apple Passkey (Face ID)**.
+
+*(WebRTC versucht dabei automatisch zuerst eine direkte P2P-Verbindung über STUN. Falls ein Schul-/Firmen-WLAN UDP komplett blockiert, kannst du in den Host-Einstellungen optional einen eigenen `turn:`/`turns:`-Server hinterlegen.)*
+
+---
+
+## 5. Profile, Steuerung & Performance-Dashboard
+
+### 3 optimierte Streaming-Profile
+- **Remote Work**: Scharfer Text für Code & Office, geordnete Eingabe, **Zwischenablage-Synchronisation**, adaptive Bitrate bis 1440p/4K.
+- **Gaming**: Maximale Priorität auf **niedrigste Eingabelatenz** (`queueDepth = 1`, `0` B-Frames, direktes Senden jeder Mausbewegung ohne Frame-Batching, `maintainFramerate`).
+- **High Quality**: Maximale Auflösung und hohe Bitrate für Medien und detaillierte Grafiken.
+
+### Live Performance-Dashboard & Benchmark-Modus
+Im Stream kannst du oben rechts das erweiterte **Performance-Dashboard** einblenden:
+- **FPS** (Browser & Host), **Auflösung**, **Bitrate**
+- **Ping & Jitter**, **Paketverlust & Drops**
+- **Encode- & Decode-Zeit**, **Decoder-Typ** (`Hardware/Browser`), **CPU-Last**
+- **Verbindungspfad** (`LAN Direkt`, `P2P Direkt (STUN)`, `TURN Relay`)
+- **Benchmark-Modus**: Vergleicht Profile automatisch über eine kurze Messphase und zeigt die gemessenen FPS, Latenzen und Bitraten direkt nebeneinander an.
+
+### Touch-Steuerung (iPad & iPhone)
 - **1 Finger tippen**: Linksklick (Doppeltippen = Doppelklick)
-- **1 Finger gedrückt halten (480 ms)**: Rechtsklick
-- **1 Finger ziehen**: Linksklick halten & ziehen (Fenster verschieben, markieren)
+- **1 Finger gedrückt halten**: Rechtsklick
+- **1 Finger ziehen**: Klicken & Ziehen (Fenster verschieben, Text markieren)
 - **2 Finger wischen**: Scrollen
 - **2 Finger tippen**: Rechtsklick
-- **Externe Maus / Trackpad / Tastatur**: Werden unter iPadOS nativ unterstützt
-- **Tastatur-Button**: Öffnet die iOS/iPadOS-Bildschirmtastatur
+- **Externe Maus / Trackpad / Tastatur**: Werden unter iPadOS nativ unterstützt.
 
-### Desktop (Mac / Windows)
-- **Maus & Mausrad**: Pixelgenaue Koordinatenumrechnung unabhängig von Retina/Seitenverhältnis; optional **Pointer Lock** in den Einstellungen
-- **Tastatur & Shortcuts**: Physische Keycodes + optionaler Windows-Modus (`Ctrl` → `Cmd`) sowie Layout-unabhängige Unicode-Eingabe (z. B. für `AltGr`-Zeichen wie `@`, `{`, `[`, `€`)
-
----
-
-## Sicherheit & Internet-Zugriff
-
-- **Keine anonymen Verbindungen**: Jede WebSocket-Signalisierung erfordert den 6-stelligen Pairing-PIN oder ein gültiges HMAC-SHA256-Sitzungstoken.
-- **Sichtbare Kontrolle auf dem Mac**: Aktive Sitzungen werden im `Mac Remote`-Fenster und der Menüleiste angezeigt; optional kann **„Manuelle Bestätigung am Mac vor jeder Sitzung“** aktiviert werden.
-- **Not-Aus**: Über **„Alle sofort trennen“** (Fenster oder Menüleiste) werden sofort alle WebRTC-Verbindungen beendet und sämtliche Sitzungstokens widerrufen.
-- **Zugriff über das Internet (ohne unsichere Portfreigabe)**:
-  1. **Empfohlen**: Privates WireGuard-VPN / **Tailscale** auf Mac und iPad installieren (verschlüsselte P2P-Verbindung ohne offene Router-Ports) oder **Cloudflare Tunnel** (`cloudflared`) für HTTPS/WSS.
-  2. **TURN-Server für restriktive NAT/Mobilfunknetze**: Im Mac-Host-Fenster unter **„Internet / TURN-Server (optional)“** (oder in `~/.macremote/config.json`) eigene `turn:`/`turns:`-Zugangsdaten (z. B. `coturn`) hinterlegen.
+### Sicherheit auf fremden Geräten
+- **Standardmäßig nicht vertrauen**: Sitzungen laufen auf fremden Geräten automatisch aus; Passwörter werden niemals im Browser gespeichert.
+- **Sitzungsverwaltung**: In der Web-App (oder direkt im Mac-Fenster) siehst du alle aktiven Geräte inkl. IP und Anmeldezeit und kannst einzelne Sitzungen oder **alle Verbindungen sofort beenden**.
 
 ---
 
-## Automatischer Start bei macOS-Anmeldung
+## 6. Häufige Fragen (FAQ)
 
-Im **Mac Remote Host**-Fenster den Schalter **„Automatisch beim macOS-Start ausführen“** aktivieren. Dadurch wird ein LaunchAgent unter `~/Library/LaunchAgents/com.macremote.host.plist` angelegt (`--headless`).
+- **Ich sehe nur einen schwarzen Bildschirm?**
+  Prüfe unter **Systemeinstellungen → Datenschutz & Sicherheit → Bildschirmaufnahme**, ob `Mac Remote` aktiviert ist, und starte die App einmal neu.
+- **Maus oder Tastatur reagieren nicht?**
+  Prüfe unter **Systemeinstellungen → Datenschutz & Sicherheit → Bedienungshilfen**, ob `Mac Remote` aktiviert ist.
+- **Der „Mit Passkey anmelden“-Button geht über `http://` nicht?**
+  Der WebAuthn-Standard erlaubt Passkeys aus Sicherheitsgründen nur über **`https://`** (z. B. `https://<mac-ip>:8443` mit installiertem CA-Zertifikat oder über **Tailscale Funnel**).
+- **Kann ich die App automatisch beim Mac-Start ausführen lassen?**
+  Ja! Im **Mac Remote**-Fenster gibt es den Schalter **„Automatisch beim macOS-Start ausführen“**.
 
 ---
 
-## Ehrliche technische Einschränkungen (insbesondere MacBook Pro 2018)
+## 7. Für Entwickler: Selbst aus dem Quellcode bauen
 
-1. **90 / 120 FPS auf dem MacBook Pro 2018**: Das interne Retina-Display läuft mit maximal **60 Hz**. Deshalb deaktiviert die UI automatisch 90/120 FPS, solange kein externer Monitor mit >60 Hz angeschlossen ist (es werden niemals künstlich leere Frames verdoppelt).
-2. **HEVC (H.265) in WebRTC**: Obwohl die Hardware des MacBook Pro 2018 HEVC über VideoToolbox encodieren kann, unterstützt das eingesetzte WebRTC-Binary (`stasel/WebRTC` M159) keine verlässliche H.265-SDP-Aushandlung/RTP-Paketierung für gemischte Browser. Deshalb ist **Hardware-H.264** der aktive primäre Codec und die HEVC-Option in der UI deaktiviert.
-3. **4K-Streaming auf Coffee Lake (2018)**: Wenn ein 4K-Monitor angeschlossen ist, kann Intel Quick Sync 4K encodieren; bei hoher Bewegung oder thermischer Drosselung reduziert der adaptive Regler (ABR) bei Encode-Zeiten >14,5 ms automatisch Bitrate bzw. Skalierung zugunsten flüssiger 60 FPS.
-4. **Audio-Streaming**: Der Fokus liegt aktuell auf extrem latenzarmer Bildschirmübertragung und Eingabesteuerung; Systemaudio-Capture (`SCStreamConfiguration.capturesAudio`) ist noch nicht integriert.
-5. **macOS-Berechtigungen**: Ohne erteilte *Bildschirmaufnahme*- und *Bedienungshilfen*-Freigabe kann macOS aus Sicherheitsgründen weder Frames aufnehmen noch Maus-/Tastatureingaben injizieren.
+Voraussetzungen: macOS mit Xcode Command Line Tools (`swift --version`) und Node.js 20+.
+
+```bash
+git clone https://github.com/leonx1002/mac-remote.git
+cd mac-remote
+./scripts/build-app.sh
+open dist/MacRemote.app
+```
+
+Für ein neutrales Universal-Release-ZIP (ad-hoc signiert, ohne lokales Entwickler-Zertifikat):
+```bash
+MAC_REMOTE_ADHOC=1 ./scripts/build-app.sh
+ditto -c -k --sequesterRsrc --keepParent dist/MacRemote.app dist/MacRemote-macOS-Universal.zip
+```
