@@ -48,6 +48,9 @@ enum TunnelDetector {
         }
 
         let url = dnsName.map { "https://\($0)" }
+        let cmdPrefix = (tsBin == "/usr/local/bin/tailscale" || tsBin == "/opt/homebrew/bin/tailscale")
+            ? "tailscale"
+            : tsBin
         return RemoteAccessStatus(
             tailscaleInstalled: true,
             tailscaleRunning: running,
@@ -55,8 +58,35 @@ enum TunnelDetector {
             tailscaleUrl: url,
             funnelActive: funnelActive,
             cloudflaredInstalled: cfBin != nil,
-            recommendedFunnelCommand: "tailscale funnel --bg \(httpPort)"
+            recommendedFunnelCommand: "\(cmdPrefix) funnel --bg \(httpPort)"
         )
+    }
+
+    static func setFunnel(enabled: Bool, httpPort: UInt16) -> (ok: Bool, message: String) {
+        guard let tsBin = findBinary(["/usr/local/bin/tailscale", "/opt/homebrew/bin/tailscale", "/Applications/Tailscale.app/Contents/MacOS/Tailscale"]) else {
+            return (false, "Tailscale ist nicht installiert.")
+        }
+        let args = enabled ? ["funnel", "--bg", "\(httpPort)"] : ["funnel", "--bg", "\(httpPort)", "off"]
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: tsBin)
+        p.arguments = args
+        let outPipe = Pipe()
+        let errPipe = Pipe()
+        p.standardOutput = outPipe
+        p.standardError = errPipe
+        do {
+            try p.run()
+            p.waitUntilExit()
+            let out = String(data: outPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+            let err = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+            let combined = [out, err].map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }.joined(separator: "\n")
+            if p.terminationStatus == 0 {
+                return (true, combined.isEmpty ? (enabled ? "Funnel aktiv" : "Funnel gestoppt") : combined)
+            }
+            return (false, combined.isEmpty ? "Tailscale Funnel Fehler (\(p.terminationStatus))" : combined)
+        } catch {
+            return (false, "Fehler beim Starten von Tailscale: \(error.localizedDescription)")
+        }
     }
 
     private static func findBinary(_ paths: [String]) -> String? {

@@ -66,10 +66,11 @@ Danach siehst du im **Mac Remote**-Fenster:
 Für wechselnde fremde Laptops empfehlen wir **Tailscale Funnel**. Auf dem fremden Laptop muss **nichts** installiert werden:
 1. Installiere [Tailscale](https://tailscale.com/download/mac) einmalig auf deinem Mac zu Hause und melde dich an.
 2. Aktiviere im Tailscale-Admin-Panel unter **DNS** sowohl **MagicDNS** als auch **HTTPS Certificates**.
-3. Führe auf deinem Mac einmalig im Terminal aus:
+3. Führe auf deinem Mac einmalig im Terminal aus (oder klicke in der App unter *Konto & Fernzugriff* auf **„Funnel starten“**):
    ```bash
-   tailscale funnel --bg 8080
+   /Applications/Tailscale.app/Contents/MacOS/Tailscale funnel --bg 8080
    ```
+   *(Falls `tailscale` per Homebrew installiert ist, reicht auch `tailscale funnel --bg 8080`. Beim allerersten Mal gibt Tailscale eventuell einen Link aus, um Funnel einmalig im Tailscale-Admin-Panel freizuschalten.)*
 4. Tailscale gibt dir eine persönliche HTTPS-Adresse wie `https://dein-mac.tailnet.ts.net`.
 5. Diese Adresse kannst du auf **jedem beliebigen Browser weltweit** öffnen — geschützt durch **HTTPS + Argon2id-Passwort + Apple Passkey (Face ID)**.
 

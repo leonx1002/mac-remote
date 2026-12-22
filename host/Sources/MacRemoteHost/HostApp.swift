@@ -25,6 +25,7 @@ final class HostAppState: ObservableObject, WebRTCManagerObserver {
     @Published var accountSavedMessage: String?
     @Published var passkeyCount: Int = 0
     @Published var remoteAccess: RemoteAccessStatus?
+    @Published var funnelMessage: String?
 
     private let configStore: ConfigStore
     private let authManager: AuthManager
@@ -387,9 +388,30 @@ struct HostControlView: View {
                     if let ra = state.remoteAccess {
                         Divider()
                         if let tsUrl = ra.tailscaleUrl {
-                            Text("Tailscale: \(tsUrl) (\(ra.funnelActive ? "Funnel aktiv" : "nur Tailnet"))")
-                                .font(.caption)
-                                .textSelection(.enabled)
+                            HStack {
+                                Text("Tailscale: \(tsUrl) (\(ra.funnelActive ? "Funnel aktiv" : "nur Tailnet"))")
+                                    .font(.caption)
+                                    .textSelection(.enabled)
+                                Spacer()
+                                Button(ra.funnelActive ? "Funnel stoppen" : "Funnel starten") {
+                                    let next = !ra.funnelActive
+                                    DispatchQueue.global(qos: .userInitiated).async {
+                                        let res = TunnelDetector.setFunnel(enabled: next, httpPort: 8080)
+                                        let updated = TunnelDetector.detect(httpPort: 8080, httpsPort: 8443)
+                                        DispatchQueue.main.async {
+                                            state.funnelMessage = res.message
+                                            state.remoteAccess = updated
+                                        }
+                                    }
+                                }
+                                .controlSize(.small)
+                            }
+                            if let fMsg = state.funnelMessage, !fMsg.isEmpty {
+                                Text(fMsg)
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                    .textSelection(.enabled)
+                            }
                         } else {
                             Text("Tailscale nicht aktiv • Funnel-Befehl: \(ra.recommendedFunnelCommand)")
                                 .font(.caption)
