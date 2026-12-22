@@ -1,0 +1,67 @@
+import React from 'react';
+import { PerformanceMetrics } from '../types/protocol';
+
+interface Props {
+  metrics: PerformanceMetrics;
+}
+
+export const PerformanceOverlay: React.FC<Props> = ({ metrics }) => {
+  const fpsClass = metrics.fps >= 55 ? 'good' : metrics.fps >= 28 ? 'warn' : 'bad';
+  const latencyClass =
+    metrics.estimatedLatencyMs <= 22 ? 'good' : metrics.estimatedLatencyMs <= 48 ? 'warn' : 'bad';
+  const bitrateText =
+    metrics.bitrateKbps >= 1000
+      ? `${(metrics.bitrateKbps / 1000).toFixed(1)} Mbps`
+      : `${metrics.bitrateKbps} kbps`;
+
+  return (
+    <aside className="perf-overlay" aria-label="Performance Statistiken">
+      <div className="perf-row">
+        <span className="perf-key">FPS</span>
+        <span className={`perf-val ${fpsClass}`}>
+          {metrics.fps} fps (Host {metrics.captureFps})
+        </span>
+      </div>
+      <div className="perf-row">
+        <span className="perf-key">Auflösung</span>
+        <span className="perf-val">
+          {metrics.width > 0 ? `${metrics.width}×${metrics.height}` : '—'}
+        </span>
+      </div>
+      <div className="perf-row">
+        <span className="perf-key">Bitrate</span>
+        <span className="perf-val">{bitrateText}</span>
+      </div>
+      <div className="perf-row">
+        <span className="perf-key">Ping / RTT</span>
+        <span className="perf-val">{metrics.rttMs.toFixed(1)} ms</span>
+      </div>
+      <div className="perf-row">
+        <span className="perf-key">Latenz (ges.)</span>
+        <span className={`perf-val ${latencyClass}`}>{metrics.estimatedLatencyMs.toFixed(1)} ms</span>
+      </div>
+      <div className="perf-row">
+        <span className="perf-key">Enc / Dec</span>
+        <span className="perf-val">
+          {metrics.encodeTimeMs.toFixed(1)} / {metrics.decodeTimeMs.toFixed(1)} ms
+        </span>
+      </div>
+      <div className="perf-row">
+        <span className="perf-key">Codec</span>
+        <span className="perf-val">
+          {metrics.codec} {metrics.hardwareAccelerated ? 'HW' : 'SW'}
+        </span>
+      </div>
+      <div className="perf-row">
+        <span className="perf-key">Verlust / Drop</span>
+        <span className="perf-val">
+          {metrics.packetLossPct}% / {metrics.framesDropped}
+        </span>
+      </div>
+      <div className="perf-row">
+        <span className="perf-key">Transport</span>
+        <span className="perf-val">{metrics.iceCandidateType}</span>
+      </div>
+    </aside>
+  );
+};

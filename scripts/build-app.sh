@@ -1,0 +1,79 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+WEB_DIR="$ROOT_DIR/web"
+HOST_DIR="$ROOT_DIR/host"
+DIST_DIR="$ROOT_DIR/dist"
+APP_DIR="$DIST_DIR/MacRemote.app"
+BUILD_CONFIG="${MAC_REMOTE_CONFIG:-release}"
+
+echo "[1/4] Web-Client bauen..."
+cd "$WEB_DIR"
+if [ ! -d "node_modules" ]; then
+  npm install
+fi
+npm run build
+
+echo "[2/4] macOS Host kompilieren ($BUILD_CONFIG)..."
+cd "$HOST_DIR"
+swift build -c "$BUILD_CONFIG"
+BIN_PATH="$HOST_DIR/.build/$BUILD_CONFIG/MacRemoteHost"
+WEBRTC_FW="$HOST_DIR/.build/artifacts/webrtc/WebRTC/WebRTC.xcframework/macos-x86_64_arm64/WebRTC.framework"
+
+if [ ! -x "$BIN_PATH" ]; then
+  echo "Fehler: Kompilierte Binary nicht gefunden unter $BIN_PATH" >&2
+  exit 1
+fi
+
+echo "[3/4] MacRemote.app Bundle schnüren..."
+rm -rf "$APP_DIR"
+mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Frameworks" "$APP_DIR/Contents/Resources/web"
+
+cp "$BIN_PATH" "$APP_DIR/Contents/MacOS/MacRemoteHost"
+cp -R "$WEBRTC_FW" "$APP_DIR/Contents/Frameworks/WebRTC.framework"
+cp -R "$WEB_DIR/dist/." "$APP_DIR/Contents/Resources/web/"
+
+if ! otool -l "$APP_DIR/Contents/MacOS/MacRemoteHost" | grep -q "@executable_path/../Frameworks"; then
+  install_name_tool -add_rpath "@executable_path/../Frameworks" "$APP_DIR/Contents/MacOS/MacRemoteHost"
+fi
+
+cat > "$APP_DIR/Contents/Info.plist" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleDevelopmentRegion</key>
+  <string>de</string>
+  <key>CFBundleExecutable</key>
+  <string>MacRemoteHost</string>
+  <key>CFBundleIdentifier</key>
+  <string>com.macremote.host</string>
+  <key>CFBundleInfoDictionaryVersion</key>
+  <string>6.0</string>
+  <key>CFBundleName</key>
+  <string>Mac Remote</string>
+  <key>CFBundleDisplayName</key>
+  <string>Mac Remote</string>
+  <key>CFBundlePackageType</key>
+  <string>APPL</string>
+  <key>CFBundleShortVersionString</key>
+  <string>1.0.0</string>
+  <key>CFBundleVersion</key>
+  <string>1</string>
+  <key>LSMinimumSystemVersion</key>
+  <string>14.0</string>
+  <key>NSHighResolutionCapable</key>
+  <true/>
+  <key>NSLocalNetworkUsageDescription</key>
+  <string>Mac Remote benötigt lokalen Netzwerkzugriff für WebRTC-Streaming und die Erkennung im WLAN.</string>
+  <key>NSScreenCaptureUsageDescription</key>
+  <string>Mac Remote benötigt Zugriff auf die Bildschirmaufnahme, um deinen Mac-Bildschirm mit niedriger Latenz an deine Geräte zu streamen.</string>
+</dict>
+</plist>
+PLIST
+
+echo "[4/4] Bundle signieren (ad-hoc)..."
+codesign --force --deep --sign - --identifier com.macremote.host "$APP_DIR"
+
+echo "Fertig: $APP_DIR"

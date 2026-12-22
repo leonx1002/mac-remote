@@ -1,0 +1,18 @@
+.DS_Store
+*.xcuserstate
+*.xcodeproj
+
+# Build outputs & dependencies
+dist/
+web/node_modules/
+web/dist/
+host/.build/
+host/.swiftpm/
+
+# Local certs/config
+.macremote/
+*.p12
+*.key
+*.crt
+*.cer
+*.srl

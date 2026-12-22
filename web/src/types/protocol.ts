@@ -1,0 +1,137 @@
+export type ResolutionPreset = 'auto' | '720p' | '1080p' | '1440p' | '4k';
+export type FpsOption = 'auto' | 30 | 60 | 90 | 120;
+export type BitrateMode = 'auto' | 'manual';
+export type StreamingMode = 'low-latency' | 'balanced' | 'high-quality';
+export type CodecPreference = 'auto' | 'h264' | 'hevc';
+export type DeviceType = 'ipad' | 'iphone' | 'mac' | 'windows' | 'other';
+
+export interface StreamConfig {
+  resolution: ResolutionPreset;
+  fps: FpsOption;
+  bitrateMode: BitrateMode;
+  manualBitrateKbps: number;
+  streamingMode: StreamingMode;
+  codec: CodecPreference;
+  hardwareEncoding: boolean;
+  touchMode: boolean;
+  performanceOverlay: boolean;
+  pointerLock: boolean;
+  mapCtrlToCmd: boolean;
+  unicodeTextMode: boolean;
+}
+
+export interface ClientCapabilities {
+  maxWidth: number;
+  maxHeight: number;
+  dpr: number;
+  refreshRateHz: number;
+  supportsHevc: boolean;
+  supportsH264: boolean;
+  supportsPointerLock: boolean;
+  touchCapable: boolean;
+}
+
+export interface DisplayInfo {
+  id: number;
+  name: string;
+  width: number;
+  height: number;
+  scaleFactor: number;
+  refreshRateHz: number;
+  isMain: boolean;
+}
+
+export interface HostCapabilities {
+  supportedResolutions: ResolutionPreset[];
+  supportedFps: number[];
+  maxRefreshRateHz: number;
+  hardwareH264: boolean;
+  hardwareHevc: boolean;
+  hevcWebRtcSupported: boolean;
+  displays: DisplayInfo[];
+}
+
+export interface HostPublicInfo {
+  hostName: string;
+  macModel: string;
+  macOSVersion: string;
+  version: string;
+  online: boolean;
+  requiresApproval: boolean;
+  screenRecordingGranted: boolean;
+  accessibilityGranted: boolean;
+  activeSessionsCount: number;
+  capabilities: HostCapabilities;
+  urls: {
+    http?: string;
+    https?: string;
+    mdns?: string;
+  };
+  iceServers: RTCIceServer[];
+}
+
+export interface HostStatsPayload {
+  type: 'host_stats';
+  captureFps: number;
+  encodedFps: number;
+  encodeTimeMs: number;
+  targetBitrateKbps: number;
+  width: number;
+  height: number;
+  codec: string;
+  hardwareAccelerated: boolean;
+  cpuUsagePct: number;
+  droppedCaptureFrames: number;
+  activeResolutionLabel: string;
+  adaptiveScaleFactor: number;
+}
+
+export interface PerformanceMetrics {
+  fps: number;
+  captureFps: number;
+  bitrateKbps: number;
+  targetBitrateKbps: number;
+  width: number;
+  height: number;
+  rttMs: number;
+  jitterMs: number;
+  decodeTimeMs: number;
+  encodeTimeMs: number;
+  estimatedLatencyMs: number;
+  packetLossPct: number;
+  framesDropped: number;
+  codec: string;
+  hardwareAccelerated: boolean;
+  networkQuality: 'excellent' | 'good' | 'fair' | 'poor';
+  iceCandidateType: string;
+  cpuUsagePct: number;
+}
+
+export type ConnectionPhase =
+  | 'disconnected'
+  | 'authenticating'
+  | 'awaiting_approval'
+  | 'negotiating'
+  | 'connected'
+  | 'reconnecting'
+  | 'error';
+
+export type SignalingIncoming =
+  | { type: 'auth_ok'; sessionToken: string; hostInfo: HostPublicInfo }
+  | { type: 'auth_error'; message: string }
+  | { type: 'awaiting_approval'; message: string }
+  | { type: 'approval_denied'; message: string }
+  | { type: 'offer'; sdp: string }
+  | { type: 'ice_candidate'; candidate: string; sdpMid: string | null; sdpMLineIndex: number }
+  | { type: 'host_status'; hostInfo: HostPublicInfo }
+  | { type: 'session_terminated'; reason: string }
+  | { type: 'error'; message: string };
+
+export const BINARY_INPUT = {
+  MOUSE_MOVE_ABS: 0x01,
+  MOUSE_MOVE_REL: 0x02,
+  MOUSE_BUTTON: 0x03,
+  WHEEL: 0x04,
+  PING: 0x05,
+  PONG: 0x85,
+} as const;

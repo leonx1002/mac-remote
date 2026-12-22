@@ -1,0 +1,286 @@
+import Foundation
+import ScreenCaptureKit
+import CoreVideo
+import CoreMedia
+import CoreGraphics
+
+protocol ScreenCapturerDelegate: AnyObject {
+    func screenCapturer(_ capturer: ScreenCapturer, didCapture pixelBuffer: CVPixelBuffer, timestampNs: Int64)
+    func screenCapturer(_ capturer: ScreenCapturer, didFail error: Error)
+    func screenCapturerDidDropFrame(_ capturer: ScreenCapturer)
+}
+
+struct CaptureProfile: Equatable {
+    var displayID: CGDirectDisplayID
+    var width: Int
+    var height: Int
+    var fps: Int
+    var showsCursor: Bool
+}
+
+final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
+    weak var delegate: ScreenCapturerDelegate?
+
+    private let videoQueue = DispatchQueue(label: "com.macremote.capture.video", qos: .userInteractive)
+    private let stateLock = NSLock()
+    private var stream: SCStream?
+    private var isRunning = false
+    private var useSyntheticSource: Bool
+    private var syntheticTimer: DispatchSourceTimer?
+    private var syntheticFrameIndex: Int64 = 0
+
+    private var currentProfile: CaptureProfile
+    private var lastPixelBuffer: CVPixelBuffer?
+    private var frameTimestampsNs: [Int64] = []
+    private(set) var captureFps: Double = 0
+    private(set) var droppedFrames: Int = 0
+
+    init(useSyntheticSource: Bool = false) {
+        self.useSyntheticSource = useSyntheticSource
+        let displays = SystemCapabilities.queryDisplays()
+        let main = displays.first(where: { $0.isMain }) ?? displays.first
+        let w = Self.even(min(1920, main?.width ?? 1920))
+        let h = Self.even(min(1080, main?.height ?? 1080))
+        self.currentProfile = CaptureProfile(
+            displayID: main?.id ?? CGMainDisplayID(),
+            width: w,
+            height: h,
+            fps: min(60, main?.refreshRateHz ?? 60),
+            showsCursor: true
+        )
+        super.init()
+    }
+
+    func activeProfile() -> CaptureProfile {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return currentProfile
+    }
+
+    func start(profile: CaptureProfile) async throws {
+        let target = stateLock.withLock { () -> CaptureProfile in
+            currentProfile = CaptureProfile(
+                displayID: profile.displayID,
+                width: Self.even(max(320, profile.width)),
+                height: Self.even(max(240, profile.height)),
+                fps: max(15, min(120, profile.fps)),
+                showsCursor: profile.showsCursor
+            )
+            return currentProfile
+        }
+
+        if useSyntheticSource {
+            startSyntheticStream(profile: target)
+            return
+        }
+
+        let shareable = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+        guard let scDisplay = shareable.displays.first(where: { $0.displayID == target.displayID }) ?? shareable.displays.first else {
+            throw NSError(domain: "MacRemoteCapture", code: 404, userInfo: [NSLocalizedDescriptionKey: "Kein aktives Display gefunden."])
+        }
+
+        let filter = SCContentFilter(display: scDisplay, excludingWindows: [])
+        let config = makeStreamConfig(for: target)
+
+        let scStream = SCStream(filter: filter, configuration: config, delegate: self)
+        try scStream.addStreamOutput(self, type: .screen, sampleHandlerQueue: videoQueue)
+        try await scStream.startCapture()
+
+        stateLock.withLock {
+            self.stream = scStream
+            self.isRunning = true
+        }
+    }
+
+    func reconfigure(profile: CaptureProfile) async {
+        let normalized = CaptureProfile(
+            displayID: profile.displayID,
+            width: Self.even(max(320, profile.width)),
+            height: Self.even(max(240, profile.height)),
+            fps: max(15, min(120, profile.fps)),
+            showsCursor: profile.showsCursor
+        )
+
+        let state = stateLock.withLock { () -> (same: Bool, oldDisplay: CGDirectDisplayID, stream: SCStream?, synthetic: Bool, running: Bool) in
+            if currentProfile == normalized && isRunning {
+                return (true, currentProfile.displayID, stream, useSyntheticSource, isRunning)
+            }
+            let old = currentProfile.displayID
+            currentProfile = normalized
+            return (false, old, stream, useSyntheticSource, isRunning)
+        }
+        if state.same { return }
+
+        if state.synthetic {
+            if state.running {
+                startSyntheticStream(profile: normalized)
+            }
+            return
+        }
+
+        if state.oldDisplay != normalized.displayID || state.stream == nil {
+            await stop()
+            try? await start(profile: normalized)
+            return
+        }
+
+        if let s = state.stream {
+            do {
+                try await s.updateConfiguration(makeStreamConfig(for: normalized))
+            } catch {
+                print("[Capture] updateConfiguration failed: \(error.localizedDescription)")
+            }
+        }
+    }
+
+    func stop() async {
+        let (scStream, timer) = stateLock.withLock { () -> (SCStream?, DispatchSourceTimer?) in
+            let s = stream
+            stream = nil
+            isRunning = false
+            let t = syntheticTimer
+            syntheticTimer = nil
+            lastPixelBuffer = nil
+            return (s, t)
+        }
+
+        timer?.cancel()
+        if let scStream {
+            try? await scStream.stopCapture()
+        }
+    }
+
+    /// Re-emits the latest captured frame (useful when a new WebRTC client connects on an idle static desktop or requests a PLI keyframe).
+    func resendLastFrameIfNeeded() {
+        stateLock.lock()
+        let pb = lastPixelBuffer
+        stateLock.unlock()
+        guard let pb else { return }
+        let ts = Int64(DispatchTime.now().uptimeNanoseconds)
+        delegate?.screenCapturer(self, didCapture: pb, timestampNs: ts)
+    }
+
+    private func makeStreamConfig(for profile: CaptureProfile) -> SCStreamConfiguration {
+        let config = SCStreamConfiguration()
+        config.width = profile.width
+        config.height = profile.height
+        config.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+        config.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(profile.fps))
+        config.queueDepth = 3
+        config.showsCursor = profile.showsCursor
+        config.scalesToFit = true
+        config.capturesAudio = false
+        return config
+    }
+
+    // MARK: - SCStreamOutput
+    func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
+        guard type == .screen else { return }
+        guard CMSampleBufferIsValid(sampleBuffer) else { return }
+
+        if let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]],
+           let statusRaw = attachments.first?[.status] as? Int,
+           let status = SCFrameStatus(rawValue: statusRaw) {
+            if status == .idle || status == .blank || status == .suspended {
+                return
+            }
+        }
+
+        guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+        let ts = Int64(DispatchTime.now().uptimeNanoseconds)
+
+        stateLock.lock()
+        lastPixelBuffer = pixelBuffer
+        frameTimestampsNs.append(ts)
+        let cutoff = ts - 1_000_000_000
+        frameTimestampsNs.removeAll { $0 < cutoff }
+        captureFps = Double(frameTimestampsNs.count)
+        stateLock.unlock()
+
+        delegate?.screenCapturer(self, didCapture: pixelBuffer, timestampNs: ts)
+    }
+
+    func stream(_ stream: SCStream, didStopWithError error: Error) {
+        stateLock.lock()
+        isRunning = false
+        stateLock.unlock()
+        delegate?.screenCapturer(self, didFail: error)
+    }
+
+    // MARK: - Synthetic NV12 Test Source (only when --synthetic-test-source is explicitly passed)
+    private func startSyntheticStream(profile: CaptureProfile) {
+        stateLock.lock()
+        syntheticTimer?.cancel()
+        isRunning = true
+        let timer = DispatchSource.makeTimerSource(queue: videoQueue)
+        let intervalNs = max(8_333_333, 1_000_000_000 / max(15, profile.fps))
+        timer.schedule(deadline: .now(), repeating: .nanoseconds(intervalNs))
+        syntheticTimer = timer
+        stateLock.unlock()
+
+        timer.setEventHandler { [weak self] in
+            guard let self else { return }
+            self.emitSyntheticFrame(width: profile.width, height: profile.height)
+        }
+        timer.resume()
+    }
+
+    private func emitSyntheticFrame(width: Int, height: Int) {
+        var pbOut: CVPixelBuffer?
+        let attrs: [CFString: Any] = [
+            kCVPixelBufferIOSurfacePropertiesKey: [:] as [String: Any]
+        ]
+        guard CVPixelBufferCreate(
+            kCFAllocatorDefault,
+            width,
+            height,
+            kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+            attrs as CFDictionary,
+            &pbOut
+        ) == kCVReturnSuccess, let pb = pbOut else { return }
+
+        CVPixelBufferLockBaseAddress(pb, [])
+        defer { CVPixelBufferUnlockBaseAddress(pb, []) }
+
+        syntheticFrameIndex &+= 1
+        let idx = syntheticFrameIndex
+
+        if let yBase = CVPixelBufferGetBaseAddressOfPlane(pb, 0)?.assumingMemoryBound(to: UInt8.self) {
+            let yStride = CVPixelBufferGetBytesPerRowOfPlane(pb, 0)
+            let maxBar = Int64(max(1, width - 80))
+            let barX = Int((idx &* 8) % maxBar)
+            for y in 0..<height {
+                let row = yBase.advanced(by: y * yStride)
+                let bg: UInt8 = UInt8(((y + Int(idx * 2)) % 96) + 28)
+                memset(row, Int32(bg), width)
+                if y >= height / 3 && y < (height * 2) / 3 {
+                    memset(row.advanced(by: barX), 225, min(80, width - barX))
+                }
+            }
+        }
+        if let uvBase = CVPixelBufferGetBaseAddressOfPlane(pb, 1)?.assumingMemoryBound(to: UInt8.self) {
+            let uvStride = CVPixelBufferGetBytesPerRowOfPlane(pb, 1)
+            let uvH = height / 2
+            let uvVal: Int32 = 128
+            for y in 0..<uvH {
+                memset(uvBase.advanced(by: y * uvStride), uvVal, width)
+            }
+        }
+
+        let ts = Int64(DispatchTime.now().uptimeNanoseconds)
+        stateLock.lock()
+        lastPixelBuffer = pb
+        frameTimestampsNs.append(ts)
+        let cutoff = ts - 1_000_000_000
+        frameTimestampsNs.removeAll { $0 < cutoff }
+        captureFps = Double(frameTimestampsNs.count)
+        stateLock.unlock()
+
+        delegate?.screenCapturer(self, didCapture: pb, timestampNs: ts)
+    }
+
+    static func even(_ n: Int) -> Int {
+        let clamped = max(2, n)
+        return clamped & ~1
+    }
+}
