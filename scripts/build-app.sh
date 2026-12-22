@@ -40,6 +40,9 @@ mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Frameworks" "$APP_DIR/Cont
 cp "$BIN_PATH" "$APP_DIR/Contents/MacOS/MacRemoteHost"
 cp -R "$WEBRTC_FW" "$APP_DIR/Contents/Frameworks/WebRTC.framework"
 cp -R "$WEB_DIR/dist/." "$APP_DIR/Contents/Resources/web/"
+if [ -f "$HOST_DIR/Resources/AppIcon.icns" ]; then
+  cp "$HOST_DIR/Resources/AppIcon.icns" "$APP_DIR/Contents/Resources/AppIcon.icns"
+fi
 
 if ! otool -l "$APP_DIR/Contents/MacOS/MacRemoteHost" | grep -q "@executable_path/../Frameworks"; then
   install_name_tool -add_rpath "@executable_path/../Frameworks" "$APP_DIR/Contents/MacOS/MacRemoteHost"
@@ -62,6 +65,8 @@ cat > "$APP_DIR/Contents/Info.plist" <<'PLIST'
   <string>Mac Remote</string>
   <key>CFBundleDisplayName</key>
   <string>Mac Remote</string>
+  <key>CFBundleIconFile</key>
+  <string>AppIcon</string>
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
@@ -96,3 +101,15 @@ else
 fi
 
 echo "Fertig: $APP_DIR"
+
+if [ "${MAC_REMOTE_DMG:-0}" = "1" ]; then
+  echo "[5/5] DMG-Installer erstellen..."
+  DMG_PATH="$DIST_DIR/MacRemote-macOS-Universal.dmg"
+  DMG_STAGE="$(mktemp -d)"
+  cp -R "$APP_DIR" "$DMG_STAGE/MacRemote.app"
+  ln -s /Applications "$DMG_STAGE/Applications"
+  rm -f "$DMG_PATH"
+  hdiutil create -volname "Mac Remote" -srcfolder "$DMG_STAGE" -ov -format UDZO "$DMG_PATH" >/dev/null
+  rm -rf "$DMG_STAGE"
+  echo "DMG erstellt: $DMG_PATH"
+fi

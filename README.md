@@ -6,9 +6,9 @@ Steuere deinen Mac von überall mit extrem niedriger Latenz, Hardware-Video-Enco
 
 ## 1. Download (Einzelne Mac-App, Universal für Apple Silicon & Intel)
 
-> **[MacRemote.app herunterladen (Universal: M1/M2/M3/M4 & Intel, macOS 13+)](https://github.com/leonx1002/mac-remote/releases/latest/download/MacRemote-macOS-Universal.zip)**
+> **[MacRemote.dmg herunterladen (Universal-Installer für Apple Silicon & Intel, macOS 13+)](https://github.com/leonx1002/mac-remote/releases/latest/download/MacRemote-macOS-Universal.dmg)**
 
-*(Alle Releases findest du auch unter [GitHub Releases](https://github.com/leonx1002/mac-remote/releases).)*
+*(Alternativ als ZIP: [MacRemote-macOS-Universal.zip](https://github.com/leonx1002/mac-remote/releases/latest/download/MacRemote-macOS-Universal.zip) · Alle Versionen unter [GitHub Releases](https://github.com/leonx1002/mac-remote/releases).)*
 
 ### Systemvoraussetzungen
 - **Host-Mac**: Jeder Mac mit **macOS 13 Ventura, 14 Sonoma, 15 Sequoia oder neuer** (Universal Binary: läuft nativ auf **Apple Silicon** und **Intel**-Macs).
@@ -20,8 +20,8 @@ Steuere deinen Mac von überall mit extrem niedriger Latenz, Hardware-Video-Enco
 ## 2. Installation & erster Start (Schritt für Schritt)
 
 ### Schritt 1: App installieren
-1. Lade [`MacRemote-macOS-Universal.zip`](https://github.com/leonx1002/mac-remote/releases/latest/download/MacRemote-macOS-Universal.zip) herunter und entpacke die ZIP-Datei (Doppelklick im Finder).
-2. Ziehe **`MacRemote.app`** in deinen Ordner **`Programme`**.
+1. Lade [`MacRemote-macOS-Universal.dmg`](https://github.com/leonx1002/mac-remote/releases/latest/download/MacRemote-macOS-Universal.dmg) herunter und öffne die Datei per Doppelklick.
+2. Ziehe **`MacRemote.app`** im geöffneten Fenster einfach auf das **`Applications` / `Programme`**-Symbol. Danach ist **Mac Remote** ganz normal über den Programme-Ordner, Spotlight (`⌘ + Leertaste`) und das Launchpad verfügbar.
 
 ### Schritt 2: Beim ersten Öffnen (Gatekeeper-Hinweis)
 Da die kostenlose Open-Source-App nicht über den kostenpflichtigen Mac App Store notarisiert ist, zeigt macOS beim allerersten Start eventuell eine Sicherheitsmeldung an:
