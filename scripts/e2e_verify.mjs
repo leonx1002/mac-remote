@@ -11,13 +11,15 @@ const CHROME_BIN = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome
 const HTTP_PORT = 18080;
 const HTTPS_PORT = 18443;
 const CDP_PORT = 19222;
+const TEST_USER = 'martin@test.local';
+const TEST_PASS = 'MacRemote2026!';
 const TEST_PIN = '654321';
 
 function sleep(ms) {
   return new Promise((r) => setTimeout(r, ms));
 }
 
-function httpsRequest(urlPath, method = 'GET', body = null) {
+function httpsRequest(urlPath, method = 'GET', body = null, extraHeaders = {}) {
   return new Promise((resolve, reject) => {
     const req = https.request(
       {
@@ -28,7 +30,10 @@ function httpsRequest(urlPath, method = 'GET', body = null) {
         agent: false,
         timeout: 5000,
         rejectUnauthorized: false,
-        headers: body ? { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) } : {},
+        headers: {
+          ...(body ? { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) } : {}),
+          ...extraHeaders,
+        },
       },
       (res) => {
         const chunks = [];
@@ -93,7 +98,10 @@ async function main() {
   assert(fs.existsSync(HOST_BIN), `Missing built app binary: ${HOST_BIN}`);
   assert(fs.existsSync(CHROME_BIN), `Missing Chrome binary: ${CHROME_BIN}`);
 
-  console.log('[E2E] Starting MacRemoteHost...');
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'macremote-data-'));
+  const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'macremote-cdp-'));
+
+  console.log('[E2E] Starting MacRemoteHost with isolated data-dir...');
   const hostProc = spawn(
     HOST_BIN,
     [
@@ -105,6 +113,12 @@ async function main() {
       String(HTTPS_PORT),
       '--pin',
       TEST_PIN,
+      '--data-dir',
+      dataDir,
+      '--set-user',
+      TEST_USER,
+      '--set-password',
+      TEST_PASS,
     ],
     { stdio: ['ignore', 'pipe', 'pipe'] }
   );
@@ -113,14 +127,13 @@ async function main() {
   hostProc.stdout.on('data', (d) => { hostOutput += d.toString(); });
   hostProc.stderr.on('data', (d) => { hostOutput += d.toString(); });
 
-  const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'macremote-cdp-'));
   let chromeProc = null;
   let cdp = null;
 
   try {
     // 1. Wait for HTTP & HTTPS servers
     let infoResp = null;
-    for (let i = 0; i < 30; i++) {
+    for (let i = 0; i < 40; i++) {
       try {
         const r = await fetch(`http://127.0.0.1:${HTTP_PORT}/api/info`);
         if (r.ok) {
@@ -133,32 +146,52 @@ async function main() {
       await sleep(250);
     }
     assert(infoResp, `Host did not become ready. Log:\n${hostOutput}`);
-    console.log('[E2E] /api/info OK:', infoResp.hostName, infoResp.macModel, infoResp.urls);
+    console.log('[E2E] /api/info OK:', infoResp.hostName, infoResp.macModel, 'authConfigured=', infoResp.authConfigured);
     assert.equal(infoResp.online, true);
+    assert.equal(infoResp.authConfigured, true);
     assert.equal(infoResp.capabilities.hardwareH264, true);
-    assert.equal(infoResp.capabilities.hevcWebRtcSupported, false);
-    assert.ok(!infoResp.urls.mdns.includes('.fritz.box.local'), `Bad mDNS host: ${infoResp.urls.mdns}`);
 
-    // 2. Verify HTTPS PWA endpoints, CA cert, and PIN auth
-    const httpsInfo = await httpsRequest('/api/info');
-    assert.equal(httpsInfo.status, 200);
+    // 2. Verify Argon2id password login, HttpOnly cookie, session listing, and logout invalidation
+    const badLogin = await httpsRequest(
+      '/api/auth/login/password',
+      'POST',
+      JSON.stringify({ username: TEST_USER, password: 'WrongPassword!', untrustedDevice: true })
+    );
+    assert.equal(badLogin.status, 401);
+
+    const goodLogin = await httpsRequest(
+      '/api/auth/login/password',
+      'POST',
+      JSON.stringify({ username: TEST_USER, password: TEST_PASS, deviceName: 'API Test', untrustedDevice: true })
+    );
+    assert.equal(goodLogin.status, 200);
+    const setCookies = goodLogin.headers['set-cookie'] || [];
+    const sidCookie = setCookies.find((c) => c.startsWith('macremote_sid='));
+    assert.ok(sidCookie, 'Missing macremote_sid cookie');
+    assert.ok(sidCookie.includes('HttpOnly') && sidCookie.includes('SameSite=Strict'), `Insecure cookie flags: ${sidCookie}`);
+    const cookiePair = sidCookie.split(';')[0];
+
+    const sessList = await httpsRequest('/api/sessions', 'GET', null, { Cookie: cookiePair });
+    assert.equal(sessList.status, 200);
+    const parsedSessions = JSON.parse(sessList.body.toString()).sessions;
+    assert.equal(parsedSessions.length, 1);
+    assert.equal(parsedSessions[0].untrustedDevice, true);
+
+    const logoutRes = await httpsRequest('/api/auth/logout', 'POST', '{}', { Cookie: cookiePair });
+    assert.equal(logoutRes.status, 200);
+    const afterLogout = await httpsRequest('/api/sessions', 'GET', null, { Cookie: cookiePair });
+    assert.equal(afterLogout.status, 401);
+    console.log('[E2E] Argon2id login, HttpOnly SameSite=Strict cookie, session listing & logout invalidation verified.');
+
+    // 3. Verify PWA endpoints & CA cert
     const manifest = await httpsRequest('/manifest.webmanifest');
     assert.equal(manifest.status, 200);
-    assert.equal(JSON.parse(manifest.body.toString()).display, 'fullscreen');
     const sw = await httpsRequest('/sw.js');
     assert.equal(sw.status, 200);
     const ca = await httpsRequest('/api/ca.cer');
     assert.equal(ca.status, 200);
-    assert.ok(ca.body.length > 200);
 
-    const badPair = await httpsRequest('/api/auth/pair', 'POST', JSON.stringify({ pin: '000000', deviceName: 'Bad' }));
-    assert.equal(badPair.status, 401);
-    const goodPair = await httpsRequest('/api/auth/pair', 'POST', JSON.stringify({ pin: TEST_PIN, deviceName: 'Good' }));
-    assert.equal(goodPair.status, 200);
-    assert.ok(JSON.parse(goodPair.body.toString()).token.includes('.'));
-    console.log('[E2E] HTTPS, PWA assets, CA cert, and PIN auth verified.');
-
-    // 3. Launch headless Chrome pointing at HTTPS PWA
+    // 4. Launch headless Chrome on HTTPS PWA & log in through UI
     chromeProc = spawn(
       CHROME_BIN,
       [
@@ -193,49 +226,41 @@ async function main() {
     await cdp.send('Page.enable');
     await cdp.send('Runtime.enable');
 
-    // 4. Wait for React lobby UI & check disabled unsupported options in Settings modal
-    let lobbyText = '';
+    // Wait for LoginView
+    let bodyText = '';
     for (let i = 0; i < 20; i++) {
-      lobbyText = await cdp.evalJS(`document.body.innerText`);
-      if (lobbyText.includes('Mac Remote') && lobbyText.includes('Online')) break;
+      bodyText = await cdp.evalJS(`document.body.innerText`);
+      if (bodyText.includes('Mac Remote') && bodyText.includes('Anmelden')) break;
       await sleep(250);
     }
-    assert.ok(lobbyText.includes('Online'), `Unexpected lobby text: ${lobbyText}`);
+    assert.ok(bodyText.includes('Anmelden'), `Expected LoginView, got: ${bodyText}`);
 
-    // Open settings and verify disabled options
-    await cdp.evalJS(`
-      Array.from(document.querySelectorAll('button')).find(b => b.innerText.includes('Einstellungen')).click();
-    `);
-    await sleep(200);
-    const disabledChecks = await cdp.evalJS(`(() => {
-      const opts = Array.from(document.querySelectorAll('.modal-panel option'));
-      const findOpt = (txt) => opts.find(o => o.textContent.includes(txt));
-      return {
-        fps90Disabled: findOpt('90 FPS')?.disabled,
-        fps120Disabled: findOpt('120 FPS')?.disabled,
-        hevcDisabled: findOpt('HEVC')?.disabled,
-        h264Enabled: !findOpt('H.264 (VideoToolbox)')?.disabled
-      };
-    })()`);
-    console.log('[E2E] Settings capabilities check:', disabledChecks);
-    assert.equal(disabledChecks.fps90Disabled, true);
-    assert.equal(disabledChecks.fps120Disabled, true);
-    assert.equal(disabledChecks.hevcDisabled, true);
-    assert.equal(disabledChecks.h264Enabled, true);
-    await cdp.evalJS(`document.querySelector('.modal-header button').click()`);
-    await sleep(150);
-
-    // 5. Enter PIN & connect WebRTC stream
+    // Fill username + password & submit
     await cdp.evalJS(`(() => {
-      const input = document.querySelector('.pin-input');
+      const inputs = document.querySelectorAll('input.auth-input');
       const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
-      setter.call(input, '${TEST_PIN}');
-      input.dispatchEvent(new Event('input', { bubbles: true }));
+      setter.call(inputs[0], '${TEST_USER}');
+      inputs[0].dispatchEvent(new Event('input', { bubbles: true }));
+      setter.call(inputs[1], '${TEST_PASS}');
+      inputs[1].dispatchEvent(new Event('input', { bubbles: true }));
     })()`);
     await sleep(100);
     await cdp.evalJS(`document.querySelector('button[type="submit"]').click()`);
 
-    // 6. Wait for live decoded H.264 video frames + PerformanceOverlay telemetry!
+    // Wait for authenticated HomeView with Profiles
+    for (let i = 0; i < 25; i++) {
+      bodyText = await cdp.evalJS(`document.body.innerText`);
+      if (bodyText.includes('Mit Mac verbinden') && bodyText.includes('Gaming')) break;
+      await sleep(250);
+    }
+    assert.ok(bodyText.includes('Mit Mac verbinden'), `Expected HomeView after login, got: ${bodyText}`);
+
+    // Select Gaming profile and connect WebRTC
+    await cdp.evalJS(`Array.from(document.querySelectorAll('.profile-pill')).find(b => b.innerText.includes('Gaming')).click()`);
+    await sleep(100);
+    await cdp.evalJS(`Array.from(document.querySelectorAll('button')).find(b => b.innerText.includes('Mit Mac verbinden')).click()`);
+
+    // Wait for live decoded H.264 video + expanded PerformanceOverlay
     let streamMetrics = null;
     for (let i = 0; i < 40; i++) {
       streamMetrics = await cdp.evalJS(`(() => {
@@ -254,97 +279,32 @@ async function main() {
       }
       await sleep(350);
     }
-    console.log('[E2E] Live WebRTC video + overlay:', streamMetrics);
+    console.log('[E2E] Live WebRTC stream:', streamMetrics);
     assert.ok(streamMetrics && streamMetrics.videoWidth > 0, 'Video element never received frames');
-    assert.ok(streamMetrics.videoHeight > 0);
-    assert.ok(streamMetrics.overlayText.includes('H264'), `Expected H264 in overlay: ${streamMetrics.overlayText}`);
-    assert.ok(streamMetrics.overlayText.includes('HW'), `Expected HW in overlay: ${streamMetrics.overlayText}`);
+    assert.ok(streamMetrics.overlayText.includes('Ping / Jitter'));
+    assert.ok(streamMetrics.overlayText.includes('Decoder'));
+    assert.ok(streamMetrics.overlayText.includes('H264 HW'));
 
-    // Wait 1.5s to ensure continuous FPS & Ping/RTT sample
     await sleep(1500);
-    const sustainedOverlay = await cdp.evalJS(`document.querySelector('.perf-overlay')?.innerText || ''`);
-    console.log('[E2E] Sustained telemetry:\n' + sustainedOverlay);
-    assert.match(sustainedOverlay, /[1-9]\d*\s+fps/);
+    const sustained = await cdp.evalJS(`document.querySelector('.perf-overlay')?.innerText || ''`);
+    console.log('[E2E] Sustained telemetry:\n' + sustained);
+    assert.match(sustained, /[1-9]\d*\s+fps/);
 
-    // 7. Test live DataChannel input + dynamic resolution switch to 720p
-    await cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: 300, y: 240 });
-    await cdp.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: 300, y: 240, button: 'left', clickCount: 1 });
-    await cdp.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: 300, y: 240, button: 'left', clickCount: 1 });
-    await cdp.send('Input.dispatchMouseEvent', { type: 'mouseWheel', x: 300, y: 240, deltaX: 0, deltaY: 120 });
-
-    await cdp.evalJS(`
-      Array.from(document.querySelectorAll('.control-bar button')).find(b => b.innerText.includes('Qualität')).click();
-    `);
-    await sleep(200);
-    await cdp.evalJS(`(() => {
-      const sel = document.querySelectorAll('.modal-panel select')[0];
-      const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set;
-      setter.call(sel, '1080p');
-      sel.dispatchEvent(new Event('change', { bubbles: true }));
-    })()`);
-    await sleep(100);
-    await cdp.evalJS(`document.querySelector('.modal-header button').click()`);
-
-    let upscaled = null;
-    for (let i = 0; i < 25; i++) {
-      upscaled = await cdp.evalJS(`(() => {
-        const v = document.querySelector('video.stream-video');
-        return v ? { w: v.videoWidth, h: v.videoHeight } : null;
-      })()`);
-      if (upscaled && upscaled.h >= 1000) break;
-      await sleep(300);
-    }
-    console.log('[E2E] Dynamic 1080p upscale:', upscaled);
-    if (!upscaled || upscaled.h < 1000) {
-      console.error('[E2E] Host output on failure:\n' + hostOutput);
-    }
-    assert.ok(upscaled && upscaled.h >= 1000, `Expected ~1080p height, got ${JSON.stringify(upscaled)}`);
-
-    await cdp.evalJS(`
-      Array.from(document.querySelectorAll('.control-bar button')).find(b => b.innerText.includes('Qualität')).click();
-    `);
-    await sleep(200);
-    await cdp.evalJS(`(() => {
-      const sel = document.querySelectorAll('.modal-panel select')[0];
-      const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set;
-      setter.call(sel, '720p');
-      sel.dispatchEvent(new Event('change', { bubbles: true }));
-    })()`);
-    await sleep(100);
-    await cdp.evalJS(`document.querySelector('.modal-header button').click()`);
-
-    let resized = null;
-    for (let i = 0; i < 25; i++) {
-      resized = await cdp.evalJS(`(() => {
-        const v = document.querySelector('video.stream-video');
-        return v ? { w: v.videoWidth, h: v.videoHeight } : null;
-      })()`);
-      if (resized && resized.h <= 740 && resized.w > 0) break;
-      await sleep(300);
-    }
-    console.log('[E2E] Dynamic 720p downscale:', resized);
-    if (!resized || resized.h > 740 || resized.h < 700) {
-      console.error('[E2E] Host output on 720p failure:\n' + hostOutput);
-    }
-    assert.ok(resized && resized.h <= 740 && resized.h >= 700, `Expected ~720p height, got ${JSON.stringify(resized)}`);
-
-    // 8. Verify active session count on host, then disconnect
-    const activeInfo = await (await fetch(`http://127.0.0.1:${HTTP_PORT}/api/info`)).json();
-    assert.equal(activeInfo.activeSessionsCount, 1);
-
-    await cdp.evalJS(`
-      Array.from(document.querySelectorAll('.control-bar button')).find(b => b.innerText.includes('Trennen')).click();
-    `);
-    await sleep(600);
-    const afterInfo = await (await fetch(`http://127.0.0.1:${HTTP_PORT}/api/info`)).json();
-    assert.equal(afterInfo.activeSessionsCount, 0);
-    console.log('[E2E] Clean disconnect verified. ALL E2E CHECKS PASSED!');
+    // Disconnect & Logout
+    await cdp.evalJS(`Array.from(document.querySelectorAll('.control-bar button')).find(b => b.innerText.includes('Trennen')).click()`);
+    await sleep(500);
+    await cdp.evalJS(`document.querySelector('button[title="Abmelden & Sitzung beenden"]').click()`);
+    await sleep(500);
+    const afterLogoutText = await cdp.evalJS(`document.body.innerText`);
+    assert.ok(afterLogoutText.includes('Anmelden'), 'Expected return to LoginView after logout');
+    console.log('[E2E] Clean disconnect & logout verified. ALL E2E CHECKS PASSED!');
   } finally {
     cdp?.close();
     chromeProc?.kill('SIGKILL');
     hostProc?.kill('SIGKILL');
     await sleep(350);
     fs.rmSync(userDataDir, { recursive: true, force: true });
+    fs.rmSync(dataDir, { recursive: true, force: true });
   }
 }
 

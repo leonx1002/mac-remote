@@ -1,17 +1,21 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  AuthStatusInfo,
   ClientCapabilities,
   ConnectionPhase,
   DeviceType,
   HostPublicInfo,
   HostStatsPayload,
   PerformanceMetrics,
+  PublicPasskeyInfo,
+  PublicSessionInfo,
   SignalingIncoming,
   StreamConfig,
+  StreamingProfile,
 } from '../types/protocol';
 import { decodePong, encodePing } from '../utils/binaryInput';
+import { performPasskeyLogin, performPasskeyRegistration } from '../utils/webauthn';
 
-const TOKEN_STORAGE_KEY = 'macremote.sessionToken';
 const CONFIG_STORAGE_KEY = 'macremote.streamConfig';
 
 interface LowLatencyReceiver extends RTCRtpReceiver {
@@ -28,15 +32,68 @@ export function detectDeviceType(): DeviceType {
   return 'other';
 }
 
+export function getDeviceLabel(): string {
+  const type = detectDeviceType();
+  const browser = /Edg\//.test(navigator.userAgent)
+    ? 'Edge'
+    : /Chrome\//.test(navigator.userAgent)
+      ? 'Chrome'
+      : /Safari\//.test(navigator.userAgent)
+        ? 'Safari'
+        : 'Browser';
+  const osLabel =
+    type === 'ipad'
+      ? 'iPad'
+      : type === 'iphone'
+        ? 'iPhone'
+        : type === 'mac'
+          ? 'Mac'
+          : type === 'windows'
+            ? 'Windows'
+            : 'Gerät';
+  return `${osLabel} (${browser})`;
+}
+
+export function profilePresetPatch(profile: StreamingProfile): Partial<StreamConfig> {
+  switch (profile) {
+    case 'gaming':
+      return {
+        profile: 'gaming',
+        streamingMode: 'low-latency',
+        resolution: 'auto',
+        fps: 60,
+        bitrateMode: 'auto',
+      };
+    case 'high-quality':
+      return {
+        profile: 'high-quality',
+        streamingMode: 'high-quality',
+        resolution: '1440p',
+        fps: 60,
+        bitrateMode: 'auto',
+      };
+    case 'remote-work':
+    default:
+      return {
+        profile: 'remote-work',
+        streamingMode: 'balanced',
+        resolution: '1080p',
+        fps: 60,
+        bitrateMode: 'auto',
+      };
+  }
+}
+
 export function defaultStreamConfig(): StreamConfig {
   const device = detectDeviceType();
   const touch = device === 'ipad' || device === 'iphone' || (navigator.maxTouchPoints || 0) > 0;
   const saved = localStorage.getItem(CONFIG_STORAGE_KEY);
   const base: StreamConfig = {
+    profile: 'remote-work',
     resolution: 'auto',
     fps: 'auto',
     bitrateMode: 'auto',
-    manualBitrateKbps: 16000,
+    manualBitrateKbps: 14000,
     streamingMode: 'low-latency',
     codec: 'h264',
     hardwareEncoding: true,
@@ -64,7 +121,7 @@ export function detectClientCapabilities(): ClientCapabilities {
       supportsH264 = caps.codecs.some((c) => /h264/i.test(c.mimeType));
     }
   } catch {
-    // Fallback
+    // ignore
   }
   return {
     maxWidth: Math.max(window.screen.width || 1920, window.innerWidth),
@@ -88,6 +145,7 @@ const INITIAL_METRICS: PerformanceMetrics = {
   rttMs: 0,
   jitterMs: 0,
   decodeTimeMs: 0,
+  decoderImplementation: '—',
   encodeTimeMs: 0,
   estimatedLatencyMs: 0,
   packetLossPct: 0,
@@ -102,13 +160,18 @@ const INITIAL_METRICS: PerformanceMetrics = {
 export function useRemoteSession() {
   const [hostInfo, setHostInfo] = useState<HostPublicInfo | null>(null);
   const [hostReachable, setHostReachable] = useState<boolean>(false);
+  const [authStatus, setAuthStatus] = useState<AuthStatusInfo | null>(null);
+  const [authLoading, setAuthLoading] = useState<boolean>(true);
+  const [lanPinAuthorized, setLanPinAuthorized] = useState<boolean>(false);
+  const [activeLanPin, setActiveLanPin] = useState<string>('');
   const [phase, setPhase] = useState<ConnectionPhase>('disconnected');
   const [statusMessage, setStatusMessage] = useState<string>('');
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [config, setConfig] = useState<StreamConfig>(() => defaultStreamConfig());
   const [metrics, setMetrics] = useState<PerformanceMetrics>(INITIAL_METRICS);
   const [remoteStream, setRemoteStream] = useState<MediaStream | null>(null);
-  const [hasSavedToken, setHasSavedToken] = useState<boolean>(() => Boolean(localStorage.getItem(TOKEN_STORAGE_KEY)));
+  const [sessions, setSessions] = useState<PublicSessionInfo[]>([]);
+  const [passkeys, setPasskeys] = useState<PublicPasskeyInfo[]>([]);
 
   const wsRef = useRef<WebSocket | null>(null);
   const pcRef = useRef<RTCPeerConnection | null>(null);
@@ -129,24 +192,36 @@ export function useRemoteSession() {
   const configRef = useRef<StreamConfig>(config);
   configRef.current = config;
 
-  const refreshHostInfo = useCallback(async () => {
+  const refreshHostAndAuth = useCallback(async () => {
     try {
-      const resp = await fetch('/api/info', { cache: 'no-store' });
-      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-      const data = (await resp.json()) as HostPublicInfo;
-      latestHostInfoRef.current = data;
-      setHostInfo(data);
-      setHostReachable(true);
+      const [infoRes, authRes] = await Promise.all([
+        fetch('/api/info', { cache: 'no-store' }),
+        fetch('/api/auth/status', { cache: 'no-store', credentials: 'same-origin' }),
+      ]);
+      if (infoRes.ok) {
+        const data = (await infoRes.json()) as HostPublicInfo;
+        latestHostInfoRef.current = data;
+        setHostInfo(data);
+        setHostReachable(true);
+      } else {
+        setHostReachable(false);
+      }
+      if (authRes.ok) {
+        const aData = (await authRes.json()) as AuthStatusInfo;
+        setAuthStatus(aData);
+      }
     } catch {
       setHostReachable(false);
+    } finally {
+      setAuthLoading(false);
     }
   }, []);
 
   useEffect(() => {
-    refreshHostInfo();
-    const id = window.setInterval(refreshHostInfo, 4000);
+    refreshHostAndAuth();
+    const id = window.setInterval(refreshHostAndAuth, 5000);
     return () => window.clearInterval(id);
-  }, [refreshHostInfo]);
+  }, [refreshHostAndAuth]);
 
   const cleanupPeer = useCallback(() => {
     inputChannelRef.current?.close();
@@ -185,8 +260,156 @@ export function useRemoteSession() {
     setStatusMessage('');
   }, [cleanupPeer]);
 
+  // Auth API Actions
+  const setupAccount = useCallback(
+    async (username: string, password: string) => {
+      const res = await fetch('/api/auth/setup', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'same-origin',
+        body: JSON.stringify({ username, password }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Konto-Einrichtung fehlgeschlagen.');
+      await refreshHostAndAuth();
+    },
+    [refreshHostAndAuth]
+  );
+
+  const loginPassword = useCallback(
+    async (username: string, password: string, untrustedDevice: boolean) => {
+      const res = await fetch('/api/auth/login/password', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'same-origin',
+        body: JSON.stringify({
+          username,
+          password,
+          deviceName: getDeviceLabel(),
+          untrustedDevice,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Anmeldung fehlgeschlagen.');
+      await refreshHostAndAuth();
+      return data as { authenticated: boolean; requiresPasskey: boolean };
+    },
+    [refreshHostAndAuth]
+  );
+
+  const loginPasskey = useCallback(async () => {
+    const optRes = await fetch('/api/auth/webauthn/login/options', {
+      method: 'POST',
+      credentials: 'same-origin',
+    });
+    const optData = await optRes.json();
+    if (!optRes.ok) throw new Error(optData.error || 'Passkey-Optionen konnten nicht geladen werden.');
+
+    const assertion = await performPasskeyLogin(optData);
+    const verifyRes = await fetch('/api/auth/webauthn/login/verify', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      credentials: 'same-origin',
+      body: JSON.stringify(assertion),
+    });
+    const verifyData = await verifyRes.json();
+    if (!verifyRes.ok) throw new Error(verifyData.error || 'Passkey-Prüfung fehlgeschlagen.');
+    await refreshHostAndAuth();
+  }, [refreshHostAndAuth]);
+
+  const registerPasskey = useCallback(
+    async (label: string) => {
+      const optRes = await fetch('/api/auth/webauthn/register/options', {
+        method: 'POST',
+        credentials: 'same-origin',
+      });
+      const optData = await optRes.json();
+      if (!optRes.ok) throw new Error(optData.error || 'Registrierungs-Optionen fehlgeschlagen.');
+
+      const attestation = await performPasskeyRegistration(optData, label);
+      const verifyRes = await fetch('/api/auth/webauthn/register/verify', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'same-origin',
+        body: JSON.stringify(attestation),
+      });
+      const verifyData = await verifyRes.json();
+      if (!verifyRes.ok) throw new Error(verifyData.error || 'Passkey konnte nicht registriert werden.');
+      await refreshHostAndAuth();
+      return verifyData as PublicPasskeyInfo;
+    },
+    [refreshHostAndAuth]
+  );
+
+  const fetchSessionsAndPasskeys = useCallback(async () => {
+    const [sRes, pRes] = await Promise.all([
+      fetch('/api/sessions', { cache: 'no-store', credentials: 'same-origin' }),
+      fetch('/api/auth/passkeys', { cache: 'no-store', credentials: 'same-origin' }),
+    ]);
+    if (sRes.ok) {
+      const sData = await sRes.json();
+      setSessions(sData.sessions || []);
+    }
+    if (pRes.ok) {
+      const pData = await pRes.json();
+      setPasskeys(pData.passkeys || []);
+    }
+  }, []);
+
+  const terminateSession = useCallback(
+    async (id: string) => {
+      await fetch('/api/sessions/terminate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'same-origin',
+        body: JSON.stringify({ id }),
+      });
+      await fetchSessionsAndPasskeys();
+      await refreshHostAndAuth();
+    },
+    [fetchSessionsAndPasskeys, refreshHostAndAuth]
+  );
+
+  const terminateAllSessions = useCallback(
+    async (keepCurrent: boolean) => {
+      await fetch('/api/sessions/terminate-all', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'same-origin',
+        body: JSON.stringify({ keepCurrent }),
+      });
+      if (!keepCurrent) {
+        disconnect();
+      }
+      await refreshHostAndAuth();
+    },
+    [disconnect, refreshHostAndAuth]
+  );
+
+  const revokePasskey = useCallback(
+    async (id: string) => {
+      await fetch('/api/auth/passkeys/revoke', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'same-origin',
+        body: JSON.stringify({ id }),
+      });
+      await fetchSessionsAndPasskeys();
+      await refreshHostAndAuth();
+    },
+    [fetchSessionsAndPasskeys, refreshHostAndAuth]
+  );
+
+  const logout = useCallback(async () => {
+    disconnect();
+    setLanPinAuthorized(false);
+    setActiveLanPin('');
+    await fetch('/api/auth/logout', { method: 'POST', credentials: 'same-origin' }).catch(() => undefined);
+    await refreshHostAndAuth();
+  }, [disconnect, refreshHostAndAuth]);
+
   const applyReceiverLatencyHints = useCallback((pc: RTCPeerConnection, streamingMode: StreamConfig['streamingMode']) => {
-    const targetSec = streamingMode === 'low-latency' ? 0 : streamingMode === 'balanced' ? 0.016 : 0.035;
+    const targetSec = streamingMode === 'low-latency' ? 0 : streamingMode === 'balanced' ? 0.012 : 0.03;
     for (const t of pc.getTransceivers()) {
       const receiver = t.receiver as LowLatencyReceiver | undefined;
       if (!receiver) continue;
@@ -194,7 +417,7 @@ export function useRemoteSession() {
         try {
           receiver.playoutDelayHint = targetSec;
         } catch {
-          // ignore browser rejection
+          // ignore
         }
       }
       if ('jitterBufferTarget' in receiver) {
@@ -221,6 +444,19 @@ export function useRemoteSession() {
     }
   }, []);
 
+  const syncClipboardToMac = useCallback(async () => {
+    try {
+      const text = await navigator.clipboard.readText();
+      if (text) sendControlMessage({ type: 'clipboard_set', text });
+    } catch {
+      // clipboard permission may be denied in some browsers
+    }
+  }, [sendControlMessage]);
+
+  const pullClipboardFromMac = useCallback(() => {
+    sendControlMessage({ type: 'clipboard_get' });
+  }, [sendControlMessage]);
+
   const updateConfig = useCallback(
     (patch: Partial<StreamConfig>) => {
       setConfig((prev) => {
@@ -229,6 +465,7 @@ export function useRemoteSession() {
         localStorage.setItem(CONFIG_STORAGE_KEY, JSON.stringify(next));
 
         const hostPayload = {
+          profile: next.profile,
           resolution: next.resolution,
           fps: String(next.fps),
           bitrateMode: next.bitrateMode,
@@ -251,8 +488,15 @@ export function useRemoteSession() {
     [applyReceiverLatencyHints]
   );
 
+  const applyProfile = useCallback(
+    (profile: StreamingProfile) => {
+      updateConfig(profilePresetPatch(profile));
+    },
+    [updateConfig]
+  );
+
   const connect = useCallback(
-    (pin?: string) => {
+    (lanPin?: string) => {
       cleanupPeer();
       wsRef.current?.close();
       setErrorMessage(null);
@@ -264,24 +508,14 @@ export function useRemoteSession() {
       wsRef.current = ws;
 
       const deviceType = detectDeviceType();
-      const deviceLabel =
-        deviceType === 'ipad'
-          ? 'iPad'
-          : deviceType === 'iphone'
-            ? 'iPhone'
-            : deviceType === 'mac'
-              ? 'Mac Browser'
-              : deviceType === 'windows'
-                ? 'Windows Laptop'
-                : 'Web Browser';
+      const deviceLabel = getDeviceLabel();
+      const effectivePin = lanPin?.trim() || activeLanPin;
 
       ws.onopen = () => {
-        const savedToken = localStorage.getItem(TOKEN_STORAGE_KEY);
         ws.send(
           JSON.stringify({
             type: 'auth',
-            pin: pin?.trim() || undefined,
-            token: pin?.trim() ? undefined : savedToken || undefined,
+            pin: effectivePin || undefined,
             deviceName: deviceLabel,
             deviceType,
             capabilities: detectClientCapabilities(),
@@ -299,8 +533,10 @@ export function useRemoteSession() {
 
         switch (msg.type) {
           case 'auth_ok': {
-            localStorage.setItem(TOKEN_STORAGE_KEY, msg.sessionToken);
-            setHasSavedToken(true);
+            if (effectivePin) {
+              setLanPinAuthorized(true);
+              setActiveLanPin(effectivePin);
+            }
             latestHostInfoRef.current = msg.hostInfo;
             setHostInfo(msg.hostInfo);
             setPhase('negotiating');
@@ -310,6 +546,7 @@ export function useRemoteSession() {
               JSON.stringify({
                 type: 'start_stream',
                 config: {
+                  profile: cfg.profile,
                   resolution: cfg.resolution,
                   fps: String(cfg.fps),
                   bitrateMode: cfg.bitrateMode,
@@ -324,8 +561,8 @@ export function useRemoteSession() {
           }
 
           case 'auth_error': {
-            localStorage.removeItem(TOKEN_STORAGE_KEY);
-            setHasSavedToken(false);
+            setLanPinAuthorized(false);
+            setActiveLanPin('');
             setPhase('error');
             setErrorMessage(msg.message);
             ws.close();
@@ -408,6 +645,8 @@ export function useRemoteSession() {
                       const obj = JSON.parse(ev.data);
                       if (obj.type === 'host_stats') {
                         hostStatsRef.current = obj as HostStatsPayload;
+                      } else if (obj.type === 'clipboard_value' && typeof obj.text === 'string') {
+                        navigator.clipboard?.writeText(obj.text).catch(() => undefined);
                       }
                     } catch {
                       // ignore
@@ -446,7 +685,7 @@ export function useRemoteSession() {
                   sdpMLineIndex: msg.sdpMLineIndex,
                 });
               } catch {
-                // ignore late/stale candidates
+                // ignore
               }
             }
             break;
@@ -457,6 +696,7 @@ export function useRemoteSession() {
             setPhase('error');
             setErrorMessage(msg.reason);
             ws.close();
+            refreshHostAndAuth();
             break;
           }
 
@@ -479,7 +719,7 @@ export function useRemoteSession() {
         }
       };
     },
-    [applyReceiverLatencyHints, cleanupPeer]
+    [activeLanPin, applyReceiverLatencyHints, cleanupPeer, refreshHostAndAuth]
   );
 
   // Poll WebRTC getStats() + send DataChannel ping for live telemetry
@@ -503,6 +743,7 @@ export function useRemoteSession() {
         let framesDecoded = 0;
         let framesDropped = 0;
         let totalDecodeTime = 0;
+        let decoderImpl = 'Hardware/Browser';
         let jitterSec = 0;
         let jitterDelaySec = 0;
         let jitterEmitted = 0;
@@ -533,6 +774,9 @@ export function useRemoteSession() {
             framesDecoded = report.framesDecoded ?? 0;
             framesDropped = report.framesDropped ?? 0;
             totalDecodeTime = report.totalDecodeTime ?? 0;
+            if (report.decoderImplementation) {
+              decoderImpl = String(report.decoderImplementation);
+            }
             jitterSec = report.jitter ?? 0;
             jitterDelaySec = report.jitterBufferDelay ?? 0;
             jitterEmitted = report.jitterBufferEmittedCount ?? 0;
@@ -545,7 +789,14 @@ export function useRemoteSession() {
             }
             const remType = candidateTypes.get(report.remoteCandidateId) || candidateTypes.get(report.localCandidateId);
             if (remType) {
-              candidateType = remType === 'host' ? 'LAN Direkt' : remType === 'srflx' ? 'STUN P2P' : remType === 'relay' ? 'TURN Relay' : remType;
+              candidateType =
+                remType === 'host'
+                  ? 'LAN Direkt'
+                  : remType === 'srflx' || remType === 'prflx'
+                    ? 'P2P Direkt (STUN)'
+                    : remType === 'relay'
+                      ? 'TURN Relay'
+                      : remType;
             }
           }
         });
@@ -587,7 +838,8 @@ export function useRemoteSession() {
         const jitterMs = Math.round(jitterSec * 1000 * 10) / 10;
         const jbMs = jitterEmitted > 0 ? Math.round((jitterDelaySec / jitterEmitted) * 1000 * 10) / 10 : 0;
         const encodeTimeMs = hostStats?.encodeTimeMs ?? 0;
-        const estimatedLatencyMs = Math.round((rttMs / 2 + encodeTimeMs + decodeTimeMs + Math.max(jbMs, jitterMs)) * 10) / 10;
+        const estimatedLatencyMs =
+          Math.round((rttMs / 2 + encodeTimeMs + decodeTimeMs + Math.max(jbMs, jitterMs)) * 10) / 10;
 
         let networkQuality: PerformanceMetrics['networkQuality'] = 'excellent';
         if (rttMs > 80 || lossPct > 2.5) networkQuality = 'poor';
@@ -604,6 +856,7 @@ export function useRemoteSession() {
           rttMs,
           jitterMs,
           decodeTimeMs,
+          decoderImplementation: decoderImpl,
           encodeTimeMs,
           estimatedLatencyMs,
           packetLossPct: lossPct,
@@ -615,34 +868,46 @@ export function useRemoteSession() {
           cpuUsagePct: hostStats?.cpuUsagePct ?? 0,
         });
       } catch {
-        // ignore transient stats failures
+        // ignore
       }
     }, 1000);
 
     return () => window.clearInterval(timer);
   }, [phase]);
 
-  const clearSavedSession = useCallback(() => {
-    localStorage.removeItem(TOKEN_STORAGE_KEY);
-    setHasSavedToken(false);
-  }, []);
+  const isLoggedIn = Boolean(authStatus?.authenticated) || lanPinAuthorized;
 
   return {
     hostInfo,
     hostReachable,
+    authStatus,
+    authLoading,
+    isLoggedIn,
     phase,
     statusMessage,
     errorMessage,
     config,
     metrics,
     remoteStream,
-    hasSavedToken,
-    refreshHostInfo,
+    sessions,
+    passkeys,
+    refreshHostAndAuth,
+    setupAccount,
+    loginPassword,
+    loginPasskey,
+    registerPasskey,
+    fetchSessionsAndPasskeys,
+    terminateSession,
+    terminateAllSessions,
+    revokePasskey,
+    logout,
     connect,
     disconnect,
     updateConfig,
+    applyProfile,
     sendBinaryInput,
     sendControlMessage,
-    clearSavedSession,
+    syncClipboardToMac,
+    pullClipboardFromMac,
   };
 }

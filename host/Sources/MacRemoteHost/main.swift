@@ -8,6 +8,9 @@ struct LaunchOptions {
     var httpPort: UInt16?
     var httpsPort: UInt16?
     var fixedPin: String?
+    var setUser: String?
+    var setPassword: String?
+    var dataDir: String?
 }
 
 func parseLaunchOptions() -> LaunchOptions {
@@ -28,6 +31,12 @@ func parseLaunchOptions() -> LaunchOptions {
             if i + 1 < args.count, let p = UInt16(args[i + 1]) { opts.httpsPort = p; i += 1 }
         case "--pin":
             if i + 1 < args.count { opts.fixedPin = args[i + 1]; i += 1 }
+        case "--set-user":
+            if i + 1 < args.count { opts.setUser = args[i + 1]; i += 1 }
+        case "--set-password":
+            if i + 1 < args.count { opts.setPassword = args[i + 1]; i += 1 }
+        case "--data-dir":
+            if i + 1 < args.count { opts.dataDir = args[i + 1]; i += 1 }
         default:
             break
         }
@@ -37,6 +46,9 @@ func parseLaunchOptions() -> LaunchOptions {
 }
 
 let opts = parseLaunchOptions()
+if let d = opts.dataDir, !d.isEmpty {
+    ConfigStore.appSupportDir = URL(fileURLWithPath: d, isDirectory: true)
+}
 let configStore = ConfigStore(
     httpPortOverride: opts.httpPort,
     httpsPortOverride: opts.httpsPort,
@@ -46,6 +58,9 @@ let configStore = ConfigStore(
 let authManager = AuthManager(configStore: configStore)
 if let fixed = opts.fixedPin, fixed.count == 6, fixed.allSatisfy(\.isNumber) {
     authManager.setPin(fixed)
+}
+if let u = opts.setUser, let p = opts.setPassword {
+    _ = authManager.setCredentials(username: u, password: p)
 }
 
 let certManager = CertificateManager()
@@ -67,7 +82,7 @@ do {
     exit(1)
 }
 
-let info = server.buildPublicInfo(requestHost: nil, isTLS: false)
+let info = server.buildPublicInfo()
 print("==========================================")
 print("  Mac Remote Host gestartet")
 print("==========================================")

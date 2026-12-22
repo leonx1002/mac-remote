@@ -16,6 +16,7 @@ struct CaptureProfile: Equatable {
     var height: Int
     var fps: Int
     var showsCursor: Bool
+    var queueDepth: Int = 2
 }
 
 final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
@@ -98,7 +99,8 @@ final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
             width: Self.even(max(320, profile.width)),
             height: Self.even(max(240, profile.height)),
             fps: max(15, min(120, profile.fps)),
-            showsCursor: profile.showsCursor
+            showsCursor: profile.showsCursor,
+            queueDepth: max(1, min(4, profile.queueDepth))
         )
 
         let state = stateLock.withLock { () -> (same: Bool, oldDisplay: CGDirectDisplayID, stream: SCStream?, synthetic: Bool, running: Bool) in
@@ -166,7 +168,7 @@ final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         config.height = profile.height
         config.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
         config.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(profile.fps))
-        config.queueDepth = 2
+        config.queueDepth = profile.queueDepth
         config.showsCursor = profile.showsCursor
         config.scalesToFit = true
         config.capturesAudio = false

@@ -1,4 +1,5 @@
 import Foundation
+import AppKit
 import WebRTC
 import CoreVideo
 
@@ -19,6 +20,7 @@ struct StreamConfigPayload: Codable, Equatable {
     var bitrateMode: String // auto, manual
     var manualBitrateKbps: Int
     var streamingMode: String // low-latency, balanced, high-quality
+    var profile: String?      // remote-work, gaming, high-quality
     var codec: String // auto, h264, hevc
     var hardwareEncoding: Bool
 
@@ -28,13 +30,14 @@ struct StreamConfigPayload: Codable, Equatable {
         bitrateMode: "auto",
         manualBitrateKbps: 15000,
         streamingMode: "low-latency",
+        profile: "remote-work",
         codec: "h264",
         hardwareEncoding: true
     )
 
     // Tolerate number or string for fps sent from JSON
     enum CodingKeys: String, CodingKey {
-        case resolution, fps, bitrateMode, manualBitrateKbps, streamingMode, codec, hardwareEncoding
+        case resolution, fps, bitrateMode, manualBitrateKbps, streamingMode, profile, codec, hardwareEncoding
     }
 
     init(
@@ -43,6 +46,7 @@ struct StreamConfigPayload: Codable, Equatable {
         bitrateMode: String,
         manualBitrateKbps: Int,
         streamingMode: String,
+        profile: String? = "remote-work",
         codec: String,
         hardwareEncoding: Bool
     ) {
@@ -51,6 +55,7 @@ struct StreamConfigPayload: Codable, Equatable {
         self.bitrateMode = bitrateMode
         self.manualBitrateKbps = manualBitrateKbps
         self.streamingMode = streamingMode
+        self.profile = profile
         self.codec = codec
         self.hardwareEncoding = hardwareEncoding
     }
@@ -68,6 +73,7 @@ struct StreamConfigPayload: Codable, Equatable {
         bitrateMode = try c.decodeIfPresent(String.self, forKey: .bitrateMode) ?? "auto"
         manualBitrateKbps = try c.decodeIfPresent(Int.self, forKey: .manualBitrateKbps) ?? 15000
         streamingMode = try c.decodeIfPresent(String.self, forKey: .streamingMode) ?? "low-latency"
+        profile = try c.decodeIfPresent(String.self, forKey: .profile) ?? "remote-work"
         codec = try c.decodeIfPresent(String.self, forKey: .codec) ?? "h264"
         hardwareEncoding = try c.decodeIfPresent(Bool.self, forKey: .hardwareEncoding) ?? true
     }
@@ -142,11 +148,12 @@ final class WebRTCManager: NSObject, ScreenCapturerDelegate {
         deviceName: String,
         deviceType: String,
         clientIP: String,
+        bypassManualApproval: Bool = false,
         config: StreamConfigPayload,
         clientCapabilities: ClientCapabilitiesPayload?,
         sendSignal: @escaping ([String: Any]) -> Void
     ) {
-        if configStore.config.requireManualApproval {
+        if configStore.config.requireManualApproval && !bypassManualApproval {
             sessionLock.lock()
             pendingApprovals[sessionId] = (deviceName, clientIP, config, clientCapabilities, sendSignal)
             sessionLock.unlock()
@@ -402,12 +409,14 @@ final class WebRTCManager: NSObject, ScreenCapturerDelegate {
         }
         let targetFps = max(15, min(dispHz, requestedFps))
 
+        let qDepth = (cfg.profile == "gaming" || cfg.streamingMode == "low-latency") ? 1 : 2
         return CaptureProfile(
             displayID: main?.id ?? CGMainDisplayID(),
             width: targetW,
             height: targetH,
             fps: targetFps,
-            showsCursor: true
+            showsCursor: true,
+            queueDepth: qDepth
         )
     }
 
@@ -438,11 +447,13 @@ final class WebRTCManager: NSObject, ScreenCapturerDelegate {
         let activePeers = Array(peers.values)
         sessionLock.unlock()
 
+        let maintainResolution = (currentConfig.profile == "remote-work" || currentConfig.profile == "high-quality" || currentConfig.streamingMode == "high-quality")
         for peer in activePeers {
             peer.applyEncodingParameters(
                 maxBitrateBps: bitrateBps,
                 minBitrateBps: max(800_000, bitrateBps / 5),
-                maxFramerate: profile.fps
+                maxFramerate: profile.fps,
+                maintainResolution: maintainResolution
             )
         }
     }
@@ -723,10 +734,10 @@ private final class PeerSession: NSObject, RTCPeerConnectionDelegate, RTCDataCha
         peerConnection?.add(ice) { _ in }
     }
 
-    func applyEncodingParameters(maxBitrateBps: Int, minBitrateBps: Int, maxFramerate: Int) {
+    func applyEncodingParameters(maxBitrateBps: Int, minBitrateBps: Int, maxFramerate: Int, maintainResolution: Bool = false) {
         guard let sender = videoSender else { return }
         let params = sender.parameters
-        params.degradationPreference = NSNumber(value: RTCDegradationPreference.maintainFramerate.rawValue)
+        params.degradationPreference = NSNumber(value: (maintainResolution ? RTCDegradationPreference.maintainResolution : RTCDegradationPreference.maintainFramerate).rawValue)
         for enc in params.encodings {
             enc.maxBitrateBps = NSNumber(value: maxBitrateBps)
             enc.minBitrateBps = NSNumber(value: minBitrateBps)
@@ -940,6 +951,20 @@ private final class PeerSession: NSObject, RTCPeerConnectionDelegate, RTCDataCha
 
         case "request_keyframe":
             capturer.resendLastFrameIfNeeded()
+
+        case "clipboard_set":
+            if let text = obj["text"] as? String {
+                DispatchQueue.main.async {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(text, forType: .string)
+                }
+            }
+
+        case "clipboard_get":
+            DispatchQueue.main.async { [weak self] in
+                let text = NSPasteboard.general.string(forType: .string) ?? ""
+                self?.sendControlJSON(["type": "clipboard_value", "text": text])
+            }
 
         case "update_config":
             if let cfgObj = obj["config"],

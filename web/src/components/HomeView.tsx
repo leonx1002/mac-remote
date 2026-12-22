@@ -1,50 +1,55 @@
-import React, { useState } from 'react';
+import React from 'react';
 import {
   AlertTriangle,
+  Gamepad2,
+  KeyRound,
+  Laptop,
+  LogOut,
   Monitor,
   Settings,
   ShieldCheck,
+  Sparkles,
   Wifi,
   Zap,
 } from 'lucide-react';
-import { ConnectionPhase, HostPublicInfo } from '../types/protocol';
+import {
+  AuthStatusInfo,
+  ConnectionPhase,
+  HostPublicInfo,
+  StreamingProfile,
+} from '../types/protocol';
 
 interface Props {
   hostInfo: HostPublicInfo | null;
   hostReachable: boolean;
+  authStatus: AuthStatusInfo | null;
+  activeProfile: StreamingProfile;
   phase: ConnectionPhase;
   statusMessage: string;
   errorMessage: string | null;
-  initialPin: string;
-  hasSavedToken: boolean;
-  onConnect: (pin?: string) => void;
+  onSelectProfile: (profile: StreamingProfile) => void;
+  onConnect: () => void;
   onOpenSettings: () => void;
-  onClearSavedToken: () => void;
+  onOpenSessions: () => void;
+  onLogout: () => void;
 }
 
 export const HomeView: React.FC<Props> = ({
   hostInfo,
   hostReachable,
+  authStatus,
+  activeProfile,
   phase,
   statusMessage,
   errorMessage,
-  initialPin,
-  hasSavedToken,
+  onSelectProfile,
   onConnect,
   onOpenSettings,
-  onClearSavedToken,
+  onOpenSessions,
+  onLogout,
 }) => {
-  const [pin, setPin] = useState(initialPin);
   const isConnecting =
     phase === 'authenticating' || phase === 'awaiting_approval' || phase === 'negotiating';
-
-  const isHttps = window.location.protocol === 'https:';
-  const showTlsHint = !isHttps && Boolean(hostInfo?.urls.https);
-
-  const handleSubmit = (e: React.FormEvent) => {
-    e.preventDefault();
-    onConnect(pin);
-  };
 
   return (
     <main className="lobby-shell">
@@ -62,101 +67,112 @@ export const HomeView: React.FC<Props> = ({
                 </p>
               </div>
             </div>
-            <div className="status-pill">
-              <span className={`status-dot ${hostReachable ? 'online' : 'offline'}`} />
-              <span>{hostReachable ? 'Online' : 'Offline'}</span>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+              <div className="status-pill">
+                <span className={`status-dot ${hostReachable ? 'online' : 'offline'}`} />
+                <span>{hostReachable ? 'Online' : 'Offline'}</span>
+              </div>
+              <button className="pill-btn" onClick={onLogout} title="Abmelden & Sitzung beenden">
+                <LogOut size={15} />
+              </button>
             </div>
           </div>
 
           <div className="info-grid">
             <div className="info-tile">
-              <div className="info-label">Host System</div>
+              <div className="info-label">Angemeldet</div>
               <div className="info-value">
-                {hostInfo ? hostInfo.macOSVersion : 'Nicht erreichbar'}
+                {authStatus?.username || 'Lokaler WLAN-Modus'}
               </div>
             </div>
             <div className="info-tile">
-              <div className="info-label">Hardware Encoder</div>
+              <div className="info-label">Passkeys / Sicherheit</div>
               <div className="info-value">
-                {hostInfo?.capabilities.hardwareH264
-                  ? 'VideoToolbox H.264 HW'
-                  : hostInfo
-                    ? 'Software Fallback'
-                    : '—'}
+                {authStatus?.passkeyCount ? `${authStatus.passkeyCount} Apple Passkey(s)` : 'Passwort aktiv'}
               </div>
             </div>
             <div className="info-tile">
-              <div className="info-label">Netzwerk & Transport</div>
+              <div className="info-label">Transport</div>
               <div className="info-value" style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
                 <Wifi size={14} />
-                <span>{hostReachable ? 'Lokales Netzwerk (WebRTC)' : 'Getrennt'}</span>
+                <span>
+                  {hostInfo?.remoteAccess?.funnelActive ? 'Tailscale Funnel + WebRTC' : 'WebRTC P2P / TURN'}
+                </span>
               </div>
             </div>
             <div className="info-tile">
-              <div className="info-label">Display Limit</div>
+              <div className="info-label">Encoder & Display</div>
               <div className="info-value">
-                {hostInfo?.capabilities.displays[0]
-                  ? `${hostInfo.capabilities.displays[0].width}×${hostInfo.capabilities.displays[0].height} @ ${hostInfo.capabilities.maxRefreshRateHz} Hz`
-                  : '—'}
+                {hostInfo?.capabilities.hardwareH264 ? 'VideoToolbox HW' : 'SW'} •{' '}
+                {hostInfo?.capabilities.maxRefreshRateHz ?? 60} Hz
               </div>
             </div>
           </div>
 
-          <form onSubmit={handleSubmit}>
-            <div className="pin-row">
-              <div className="pin-label">
-                <span>
-                  {hasSavedToken && !pin
-                    ? 'Gespeichertes Gerätetoken aktiv (PIN optional)'
-                    : '6-stellige Pairing-PIN vom Mac'}
-                </span>
-                {hasSavedToken && (
-                  <button
-                    type="button"
-                    onClick={onClearSavedToken}
-                    style={{
-                      background: 'none',
-                      border: 'none',
-                      color: 'var(--accent)',
-                      cursor: 'pointer',
-                      fontSize: 12,
-                    }}
-                  >
-                    Token zurücksetzen
-                  </button>
-                )}
-              </div>
-              <input
-                className="pin-input"
-                type="text"
-                inputMode="numeric"
-                maxLength={6}
-                placeholder={hasSavedToken ? '••••••' : '000000'}
-                value={pin}
-                onChange={(e) => setPin(e.target.value.replace(/\D/g, '').slice(0, 6))}
-              />
+          <div style={{ marginBottom: 16 }}>
+            <div className="info-label" style={{ marginBottom: 8 }}>
+              Nutzungsprofil
             </div>
-
-            <div className="action-row">
+            <div className="profile-pills">
               <button
-                type="submit"
-                className="btn-primary"
-                disabled={!hostReachable || isConnecting || (!hasSavedToken && pin.length < 6)}
+                type="button"
+                className={`profile-pill ${activeProfile === 'remote-work' ? 'active' : ''}`}
+                onClick={() => onSelectProfile('remote-work')}
               >
-                <Zap size={17} />
-                <span>{isConnecting ? statusMessage || 'Verbinde…' : 'Mit Mac verbinden'}</span>
+                <Laptop size={15} />
+                <span>Remote Work</span>
               </button>
-              <button type="button" className="btn-secondary" onClick={onOpenSettings}>
-                <Settings size={17} />
-                <span>Einstellungen</span>
+              <button
+                type="button"
+                className={`profile-pill ${activeProfile === 'gaming' ? 'active' : ''}`}
+                onClick={() => onSelectProfile('gaming')}
+              >
+                <Gamepad2 size={15} />
+                <span>Gaming</span>
+              </button>
+              <button
+                type="button"
+                className={`profile-pill ${activeProfile === 'high-quality' ? 'active' : ''}`}
+                onClick={() => onSelectProfile('high-quality')}
+              >
+                <Sparkles size={15} />
+                <span>High Quality</span>
               </button>
             </div>
-          </form>
+          </div>
+
+          <div className="action-row">
+            <button
+              type="button"
+              className="btn-primary"
+              onClick={onConnect}
+              disabled={!hostReachable || isConnecting}
+            >
+              <Zap size={17} />
+              <span>{isConnecting ? statusMessage || 'Verbinde…' : 'Mit Mac verbinden'}</span>
+            </button>
+            <button type="button" className="btn-secondary" onClick={onOpenSessions} title="Geräte & Passkeys">
+              <KeyRound size={17} />
+            </button>
+            <button type="button" className="btn-secondary" onClick={onOpenSettings} title="Einstellungen">
+              <Settings size={17} />
+            </button>
+          </div>
 
           {errorMessage && (
             <div className="banner error" role="alert">
               <AlertTriangle size={17} style={{ flexShrink: 0, marginTop: 2 }} />
               <span>{errorMessage}</span>
+            </div>
+          )}
+
+          {authStatus && authStatus.passkeyCount === 0 && (
+            <div className="banner info">
+              <ShieldCheck size={17} style={{ flexShrink: 0, marginTop: 2 }} />
+              <div>
+                Empfehlung: Unter <strong>Geräte & Passkeys</strong> deinen Apple Passkey (iPhone
+                Face ID) registrieren, damit du dich auf Schul-Laptops per QR-Code anmelden kannst.
+              </div>
             </div>
           )}
 
@@ -169,18 +185,6 @@ export const HomeView: React.FC<Props> = ({
                   {!hostInfo.screenRecordingGranted && '• Bildschirmaufnahme fehlt '}
                   {!hostInfo.accessibilityGranted && '• Bedienungshilfen (Maus/Tastatur) fehlen'}
                 </div>
-              </div>
-            </div>
-          )}
-
-          {showTlsHint && (
-            <div className="banner info">
-              <ShieldCheck size={17} style={{ flexShrink: 0, marginTop: 2 }} />
-              <div>
-                Für die volle iPad/iPhone PWA („Zum Home-Bildschirm“) über HTTPS:{' '}
-                <a href="/api/ca.cer">Zertifikat laden</a>, unter iOS/iPadOS installieren &
-                vertrauen, dann{' '}
-                <a href={hostInfo?.urls.https}>{hostInfo?.urls.https}</a> öffnen.
               </div>
             </div>
           )}

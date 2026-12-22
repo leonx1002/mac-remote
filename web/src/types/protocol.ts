@@ -2,10 +2,12 @@ export type ResolutionPreset = 'auto' | '720p' | '1080p' | '1440p' | '4k';
 export type FpsOption = 'auto' | 30 | 60 | 90 | 120;
 export type BitrateMode = 'auto' | 'manual';
 export type StreamingMode = 'low-latency' | 'balanced' | 'high-quality';
+export type StreamingProfile = 'remote-work' | 'gaming' | 'high-quality';
 export type CodecPreference = 'auto' | 'h264' | 'hevc';
 export type DeviceType = 'ipad' | 'iphone' | 'mac' | 'windows' | 'other';
 
 export interface StreamConfig {
+  profile: StreamingProfile;
   resolution: ResolutionPreset;
   fps: FpsOption;
   bitrateMode: BitrateMode;
@@ -51,13 +53,26 @@ export interface HostCapabilities {
   displays: DisplayInfo[];
 }
 
+export interface RemoteAccessStatus {
+  tailscaleInstalled: boolean;
+  tailscaleRunning: boolean;
+  tailscaleDnsName: string | null;
+  tailscaleUrl: string | null;
+  funnelActive: boolean;
+  cloudflaredInstalled: boolean;
+  recommendedFunnelCommand: string;
+}
+
 export interface HostPublicInfo {
   hostName: string;
   macModel: string;
   macOSVersion: string;
-  version: string;
+  version: String;
   online: boolean;
   requiresApproval: boolean;
+  authConfigured?: boolean;
+  passkeyCount?: number;
+  allowLocalPin?: boolean;
   screenRecordingGranted: boolean;
   accessibilityGranted: boolean;
   activeSessionsCount: number;
@@ -67,7 +82,49 @@ export interface HostPublicInfo {
     https?: string;
     mdns?: string;
   };
+  remoteAccess?: RemoteAccessStatus;
   iceServers: RTCIceServer[];
+}
+
+export interface AuthStatusInfo {
+  configured: boolean;
+  username: string;
+  authenticated: boolean;
+  preAuthActive: boolean;
+  passkeyCount: number;
+  requiresPasskey: boolean;
+  allowLocalPin: boolean;
+  rpId: string;
+  isSecureContext: boolean;
+  session?: {
+    id: string;
+    deviceName: string;
+    clientIP: string;
+    createdAt: number;
+    expiresAt: number;
+    untrustedDevice: boolean;
+  };
+}
+
+export interface PublicSessionInfo {
+  id: string;
+  deviceName: string;
+  userAgent: string;
+  clientIP: string;
+  createdAt: number;
+  lastSeenAt: number;
+  expiresAt: number;
+  durationSec: number;
+  isCurrent: boolean;
+  untrustedDevice: boolean;
+}
+
+export interface PublicPasskeyInfo {
+  id: string;
+  label: string;
+  transports: string[];
+  createdAt: number;
+  lastUsedAt?: number | null;
 }
 
 export interface HostStatsPayload {
@@ -96,6 +153,7 @@ export interface PerformanceMetrics {
   rttMs: number;
   jitterMs: number;
   decodeTimeMs: number;
+  decoderImplementation: string;
   encodeTimeMs: number;
   estimatedLatencyMs: number;
   packetLossPct: number;
@@ -105,6 +163,19 @@ export interface PerformanceMetrics {
   networkQuality: 'excellent' | 'good' | 'fair' | 'poor';
   iceCandidateType: string;
   cpuUsagePct: number;
+}
+
+export interface BenchmarkResult {
+  profile: StreamingProfile;
+  avgFps: number;
+  minFps: number;
+  avgRttMs: number;
+  avgJitterMs: number;
+  avgLatencyMs: number;
+  avgBitrateKbps: number;
+  framesDroppedDelta: number;
+  resolution: string;
+  transport: string;
 }
 
 export type ConnectionPhase =

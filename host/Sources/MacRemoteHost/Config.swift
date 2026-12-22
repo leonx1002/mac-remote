@@ -33,13 +33,13 @@ struct HostConfig: Codable {
 }
 
 final class ConfigStore {
-    static let appSupportDir: URL = {
+    static var appSupportDir: URL = {
         let home = FileManager.default.homeDirectoryForCurrentUser
         return home.appendingPathComponent(".macremote", isDirectory: true)
     }()
 
-    static let configURL: URL = appSupportDir.appendingPathComponent("config.json")
-    static let certsDir: URL = appSupportDir.appendingPathComponent("certs", isDirectory: true)
+    static var configURL: URL { appSupportDir.appendingPathComponent("config.json") }
+    static var certsDir: URL { appSupportDir.appendingPathComponent("certs", isDirectory: true) }
 
     private(set) var config: HostConfig
     private let lock = NSLock()

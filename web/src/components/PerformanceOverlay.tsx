@@ -8,7 +8,7 @@ interface Props {
 export const PerformanceOverlay: React.FC<Props> = ({ metrics }) => {
   const fpsClass = metrics.fps >= 55 ? 'good' : metrics.fps >= 28 ? 'warn' : 'bad';
   const latencyClass =
-    metrics.estimatedLatencyMs <= 22 ? 'good' : metrics.estimatedLatencyMs <= 48 ? 'warn' : 'bad';
+    metrics.estimatedLatencyMs <= 25 ? 'good' : metrics.estimatedLatencyMs <= 50 ? 'warn' : 'bad';
   const bitrateText =
     metrics.bitrateKbps >= 1000
       ? `${(metrics.bitrateKbps / 1000).toFixed(1)} Mbps`
@@ -33,8 +33,10 @@ export const PerformanceOverlay: React.FC<Props> = ({ metrics }) => {
         <span className="perf-val">{bitrateText}</span>
       </div>
       <div className="perf-row">
-        <span className="perf-key">Ping / RTT</span>
-        <span className="perf-val">{metrics.rttMs.toFixed(1)} ms</span>
+        <span className="perf-key">Ping / Jitter</span>
+        <span className="perf-val">
+          {metrics.rttMs.toFixed(1)} / {metrics.jitterMs.toFixed(1)} ms
+        </span>
       </div>
       <div className="perf-row">
         <span className="perf-key">Latenz (ges.)</span>
@@ -47,9 +49,13 @@ export const PerformanceOverlay: React.FC<Props> = ({ metrics }) => {
         </span>
       </div>
       <div className="perf-row">
-        <span className="perf-key">Codec</span>
+        <span className="perf-key">Decoder</span>
+        <span className="perf-val">{metrics.decoderImplementation}</span>
+      </div>
+      <div className="perf-row">
+        <span className="perf-key">Codec / CPU</span>
         <span className="perf-val">
-          {metrics.codec} {metrics.hardwareAccelerated ? 'HW' : 'SW'}
+          {metrics.codec} {metrics.hardwareAccelerated ? 'HW' : 'SW'} • {metrics.cpuUsagePct.toFixed(0)}%
         </span>
       </div>
       <div className="perf-row">
@@ -59,7 +65,7 @@ export const PerformanceOverlay: React.FC<Props> = ({ metrics }) => {
         </span>
       </div>
       <div className="perf-row">
-        <span className="perf-key">Transport</span>
+        <span className="perf-key">Pfad</span>
         <span className="perf-val">{metrics.iceCandidateType}</span>
       </div>
     </aside>

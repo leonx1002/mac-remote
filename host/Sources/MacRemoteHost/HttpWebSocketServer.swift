@@ -30,6 +30,13 @@ final class HttpWebSocketServer {
         self.certManager = certManager
         self.webRTCManager = webRTCManager
         self.webDistURL = webDistURL
+
+        self.authManager.onSessionRevoked = { [weak self] webSid in
+            self?.disconnectWebSockets(forWebSessionId: webSid, reason: "Sitzung wurde beendet.")
+        }
+        self.authManager.onAllSessionsRevoked = { [weak self] in
+            self?.disconnectAllWebSockets(reason: "Alle Sitzungen wurden beendet.")
+        }
     }
 
     func start() throws {
@@ -92,7 +99,7 @@ final class HttpWebSocketServer {
     }
 
     func broadcastHostStatus() {
-        let info = buildPublicInfo(requestHost: nil, isTLS: false)
+        let info = buildPublicInfo(headers: [:], remoteIP: "127.0.0.1", isTLS: false)
         guard let infoData = try? JSONEncoder().encode(info),
               let infoObj = try? JSONSerialization.jsonObject(with: infoData) else { return }
         let msg: [String: Any] = ["type": "host_status", "hostInfo": infoObj]
@@ -105,13 +112,37 @@ final class HttpWebSocketServer {
         }
     }
 
-    func buildPublicInfo(requestHost: String?, isTLS: Bool) -> HostPublicInfoPayload {
+    func disconnectWebSockets(forWebSessionId sid: String, reason: String) {
+        connLock.lock()
+        let targets = wsConnections.values.filter { $0.webSessionId == sid }
+        connLock.unlock()
+        for c in targets {
+            c.sendJSON(["type": "session_terminated", "reason": reason])
+            webRTCManager.removeSession(c.id)
+            c.close()
+        }
+    }
+
+    func disconnectAllWebSockets(reason: String) {
+        connLock.lock()
+        let targets = Array(wsConnections.values)
+        connLock.unlock()
+        for c in targets {
+            c.sendJSON(["type": "session_terminated", "reason": reason])
+            c.close()
+        }
+        webRTCManager.disconnectAll(reason: reason)
+    }
+
+    func buildPublicInfo(headers: [String: String] = [:], remoteIP: String = "127.0.0.1", isTLS: Bool = false) -> HostPublicInfoPayload {
         let ips = SystemCapabilities.activeLANIPv4Addresses()
         let primaryIP = ips.first ?? "127.0.0.1"
         let bonjour = SystemCapabilities.localBonjourHostname()
         let httpPort = configStore.config.httpPort
         let httpsPort = configStore.config.httpsPort
         let tlsAvailable = (httpsListener != nil)
+        let remoteAccess = TunnelDetector.detect(httpPort: httpPort, httpsPort: httpsPort)
+        let allowLocalPin = Self.isDirectPrivateRequest(headers: headers, remoteIP: remoteIP)
 
         return HostPublicInfoPayload(
             hostName: SystemCapabilities.hostName(),
@@ -120,6 +151,9 @@ final class HttpWebSocketServer {
             version: SystemCapabilities.appVersion,
             online: true,
             requiresApproval: configStore.config.requireManualApproval,
+            authConfigured: authManager.isAccountConfigured,
+            passkeyCount: authManager.enrolledPasskeyCount,
+            allowLocalPin: allowLocalPin,
             screenRecordingGranted: SystemCapabilities.isScreenRecordingGranted(),
             accessibilityGranted: SystemCapabilities.isAccessibilityGranted(),
             activeSessionsCount: webRTCManager.activeSessions().count,
@@ -129,6 +163,7 @@ final class HttpWebSocketServer {
                 https: tlsAvailable ? "https://\(primaryIP):\(httpsPort)" : nil,
                 mdns: tlsAvailable ? "https://\(bonjour):\(httpsPort)" : "http://\(bonjour):\(httpPort)"
             ),
+            remoteAccess: remoteAccess,
             iceServers: configStore.config.iceServers
         )
     }
@@ -153,6 +188,7 @@ final class HttpWebSocketServer {
         connLock.unlock()
     }
 
+    // MARK: - HTTP Routing
     fileprivate func handleHTTPRequest(
         method: String,
         path: String,
@@ -160,67 +196,320 @@ final class HttpWebSocketServer {
         body: Data,
         remoteIP: String,
         isTLS: Bool
-    ) -> (status: Int, contentType: String, extraHeaders: [String: String], body: Data) {
+    ) -> (status: Int, contentType: String, extraHeaders: [(String, String)], body: Data) {
         let cleanPath = path.split(separator: "?").first.map(String.init) ?? "/"
+        let cookies = Self.parseCookies(headers["cookie"])
+        let secureCookie = isTLS || headers["x-forwarded-proto"]?.lowercased() == "https" || headers["x-forwarded-host"] != nil
+        let effectiveIP = Self.effectiveClientIP(headers: headers, remoteIP: remoteIP)
+        let originCtx = WebAuthnService.resolveOriginContext(headers: headers, isTLS: isTLS)
 
         if method == "OPTIONS" {
-            return (204, "text/plain", corsHeaders(), Data())
+            return (204, "text/plain", [], Data())
         }
 
         if method == "GET" && cleanPath == "/api/health" {
-            let ok = try! JSONSerialization.data(withJSONObject: ["ok": true])
-            return (200, "application/json; charset=utf-8", corsHeaders(), ok)
+            return jsonResponse(200, ["ok": true])
         }
 
         if method == "GET" && cleanPath == "/api/info" {
-            let info = buildPublicInfo(requestHost: headers["host"], isTLS: isTLS)
+            let info = buildPublicInfo(headers: headers, remoteIP: remoteIP, isTLS: isTLS)
             let data = (try? JSONEncoder().encode(info)) ?? Data("{}".utf8)
-            return (200, "application/json; charset=utf-8", corsHeaders(), data)
+            return (200, "application/json; charset=utf-8", [("Cache-Control", "no-store")], data)
         }
 
+        // Auth status (safe public metadata, never leaks credentials)
+        if method == "GET" && cleanPath == "/api/auth/status" {
+            let sid = cookies["macremote_sid"] ?? ""
+            let session = authManager.validateWebSession(sid)
+            let preAuth = cookies["macremote_preauth"] != nil
+            var payload: [String: Any] = [
+                "configured": authManager.isAccountConfigured,
+                "username": authManager.configuredUsername ?? "",
+                "authenticated": session != nil,
+                "preAuthActive": preAuth,
+                "passkeyCount": authManager.enrolledPasskeyCount,
+                "requiresPasskey": authManager.enrolledPasskeyCount > 0,
+                "allowLocalPin": Self.isDirectPrivateRequest(headers: headers, remoteIP: remoteIP),
+                "rpId": originCtx.rpId,
+                "isSecureContext": secureCookie || originCtx.rpId == "localhost"
+            ]
+            if let s = session {
+                payload["session"] = [
+                    "id": s.id,
+                    "deviceName": s.deviceName,
+                    "clientIP": s.clientIP,
+                    "createdAt": s.createdAt,
+                    "expiresAt": s.expiresAt,
+                    "untrustedDevice": s.untrustedDevice
+                ]
+            }
+            return jsonResponse(200, payload, extraHeaders: [("Cache-Control", "no-store")])
+        }
+
+        // Localhost-only initial account setup when unconfigured
+        if method == "POST" && cleanPath == "/api/auth/setup" {
+            guard Self.isLoopbackIP(remoteIP) && headers["x-forwarded-for"] == nil && headers["x-forwarded-host"] == nil else {
+                return jsonResponse(403, ["error": "Ersteinrichtung nur lokal auf dem Mac erlaubt."])
+            }
+            guard !authManager.isAccountConfigured else {
+                return jsonResponse(409, ["error": "Konto ist bereits eingerichtet."])
+            }
+            guard let json = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
+                  let username = json["username"] as? String,
+                  let password = json["password"] as? String,
+                  password.count >= 8 else {
+                return jsonResponse(400, ["error": "Benutzername und Passwort (min. 8 Zeichen) erforderlich."])
+            }
+            guard authManager.setCredentials(username: username, password: password) else {
+                return jsonResponse(500, ["error": "Konto konnte nicht gespeichert werden."])
+            }
+            return jsonResponse(200, ["ok": true])
+        }
+
+        // Step 1: Argon2id Password Login
+        if method == "POST" && cleanPath == "/api/auth/login/password" {
+            guard let json = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
+                  let username = json["username"] as? String,
+                  let password = json["password"] as? String else {
+                return jsonResponse(400, ["error": "Benutzername und Passwort erforderlich."])
+            }
+            let deviceName = (json["deviceName"] as? String) ?? "Browser"
+            let untrusted = (json["untrustedDevice"] as? Bool) ?? true
+            let ua = headers["user-agent"] ?? ""
+
+            switch authManager.verifyPasswordStep(
+                username: username,
+                password: password,
+                deviceName: deviceName,
+                userAgent: ua,
+                clientIP: effectiveIP,
+                untrustedDevice: untrusted
+            ) {
+            case .success(let res):
+                if res.requiresPasskey, let pre = res.preAuthToken {
+                    let cookie = Self.makeCookie(name: "macremote_preauth", value: pre, maxAge: 180, secure: secureCookie)
+                    return jsonResponse(200, [
+                        "authenticated": false,
+                        "requiresPasskey": true,
+                        "rpId": originCtx.rpId
+                    ], extraHeaders: [("Set-Cookie", cookie), ("Cache-Control", "no-store")])
+                } else if let sess = res.session {
+                    let maxAge = max(60, Int(sess.expiresAt - sess.createdAt))
+                    let cookie = Self.makeCookie(name: "macremote_sid", value: sess.id, maxAge: maxAge, secure: secureCookie)
+                    return jsonResponse(200, [
+                        "authenticated": true,
+                        "requiresPasskey": false,
+                        "passkeyCount": authManager.enrolledPasskeyCount
+                    ], extraHeaders: [("Set-Cookie", cookie), ("Cache-Control", "no-store")])
+                }
+                return jsonResponse(500, ["error": "Unerwarteter Auth-Status."])
+            case .failure(let err):
+                let status = if case .rateLimited(_) = err { 429 } else { 401 }
+                return jsonResponse(status, ["error": err.localizedMessage])
+            }
+        }
+
+        // Step 2: WebAuthn Passkey Authentication (Options)
+        if method == "POST" && cleanPath == "/api/auth/webauthn/login/options" {
+            guard let pre = cookies["macremote_preauth"],
+                  let options = authManager.beginPasskeyLogin(preAuthToken: pre, ctx: originCtx) else {
+                return jsonResponse(401, ["error": "Passwort-Vorprüfung fehlt oder abgelaufen."])
+            }
+            return jsonResponse(200, options, extraHeaders: [("Cache-Control", "no-store")])
+        }
+
+        // Step 2: WebAuthn Passkey Authentication (Verify)
+        if method == "POST" && cleanPath == "/api/auth/webauthn/login/verify" {
+            guard let pre = cookies["macremote_preauth"],
+                  let json = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
+                  let credId = json["id"] as? String,
+                  let resp = json["response"] as? [String: Any],
+                  let clientData = resp["clientDataJSON"] as? String,
+                  let authData = resp["authenticatorData"] as? String,
+                  let signature = resp["signature"] as? String else {
+                return jsonResponse(400, ["error": "Ungültige Passkey-Antwort."])
+            }
+
+            switch authManager.finishPasskeyLogin(
+                preAuthToken: pre,
+                credentialIdB64U: credId,
+                clientDataJSONB64U: clientData,
+                authenticatorDataB64U: authData,
+                signatureB64U: signature,
+                ctx: originCtx
+            ) {
+            case .success(let sess):
+                let maxAge = max(60, Int(sess.expiresAt - sess.createdAt))
+                let sidCookie = Self.makeCookie(name: "macremote_sid", value: sess.id, maxAge: maxAge, secure: secureCookie)
+                let clearPre = Self.makeCookie(name: "macremote_preauth", value: "", maxAge: 0, secure: secureCookie)
+                return jsonResponse(200, [
+                    "authenticated": true,
+                    "sessionId": sess.id
+                ], extraHeaders: [
+                    ("Set-Cookie", sidCookie),
+                    ("Set-Cookie", clearPre),
+                    ("Cache-Control", "no-store")
+                ])
+            case .failure(let err):
+                return jsonResponse(401, ["error": err.message])
+            }
+        }
+
+        // Passkey Registration (requires active authenticated session)
+        if method == "POST" && cleanPath == "/api/auth/webauthn/register/options" {
+            let sid = cookies["macremote_sid"] ?? ""
+            guard let opts = authManager.beginPasskeyRegistration(sessionId: sid, ctx: originCtx) else {
+                return jsonResponse(401, ["error": "Nicht angemeldet."])
+            }
+            return jsonResponse(200, opts, extraHeaders: [("Cache-Control", "no-store")])
+        }
+
+        if method == "POST" && cleanPath == "/api/auth/webauthn/register/verify" {
+            let sid = cookies["macremote_sid"] ?? ""
+            guard let json = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
+                  let credId = json["id"] as? String,
+                  let resp = json["response"] as? [String: Any],
+                  let clientData = resp["clientDataJSON"] as? String,
+                  let attObj = resp["attestationObject"] as? String else {
+                return jsonResponse(400, ["error": "Ungültige Registrierungsdaten."])
+            }
+            let transports = (json["transports"] as? [String]) ?? (resp["transports"] as? [String]) ?? ["hybrid", "internal"]
+            let label = (json["label"] as? String) ?? "Apple Passkey"
+
+            switch authManager.finishPasskeyRegistration(
+                sessionId: sid,
+                credentialIdB64U: credId,
+                clientDataJSONB64U: clientData,
+                attestationObjectB64U: attObj,
+                transports: transports,
+                label: label,
+                ctx: originCtx
+            ) {
+            case .success(let info):
+                let data = (try? JSONEncoder().encode(info)) ?? Data("{}".utf8)
+                return (200, "application/json; charset=utf-8", [("Cache-Control", "no-store")], data)
+            case .failure(let err):
+                return jsonResponse(400, ["error": err.message])
+            }
+        }
+
+        if method == "GET" && cleanPath == "/api/auth/passkeys" {
+            let sid = cookies["macremote_sid"] ?? ""
+            guard authManager.validateWebSession(sid) != nil else {
+                return jsonResponse(401, ["error": "Nicht angemeldet."])
+            }
+            let list = authManager.listPasskeys()
+            let data = (try? JSONEncoder().encode(["passkeys": list])) ?? Data("{}".utf8)
+            return (200, "application/json; charset=utf-8", [("Cache-Control", "no-store")], data)
+        }
+
+        if method == "POST" && cleanPath == "/api/auth/passkeys/revoke" {
+            let sid = cookies["macremote_sid"] ?? ""
+            guard authManager.validateWebSession(sid) != nil else {
+                return jsonResponse(401, ["error": "Nicht angemeldet."])
+            }
+            guard let json = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
+                  let id = json["id"] as? String else {
+                return jsonResponse(400, ["error": "Passkey-ID fehlt."])
+            }
+            let ok = authManager.revokePasskey(id: id)
+            return jsonResponse(ok ? 200 : 404, ["ok": ok])
+        }
+
+        // Session & Device Management
+        if method == "GET" && cleanPath == "/api/sessions" {
+            let sid = cookies["macremote_sid"] ?? ""
+            guard authManager.validateWebSession(sid) != nil else {
+                return jsonResponse(401, ["error": "Nicht angemeldet."])
+            }
+            let sessions = authManager.listWebSessions(currentSessionId: sid)
+            let data = (try? JSONEncoder().encode(["sessions": sessions])) ?? Data("{}".utf8)
+            return (200, "application/json; charset=utf-8", [("Cache-Control", "no-store")], data)
+        }
+
+        if method == "POST" && cleanPath == "/api/sessions/terminate" {
+            let sid = cookies["macremote_sid"] ?? ""
+            guard authManager.validateWebSession(sid) != nil else {
+                return jsonResponse(401, ["error": "Nicht angemeldet."])
+            }
+            guard let json = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
+                  let targetId = json["id"] as? String else {
+                return jsonResponse(400, ["error": "Sitzungs-ID fehlt."])
+            }
+            let ok = authManager.terminateWebSession(id: targetId)
+            return jsonResponse(ok ? 200 : 404, ["ok": ok])
+        }
+
+        if method == "POST" && cleanPath == "/api/sessions/terminate-all" {
+            let sid = cookies["macremote_sid"] ?? ""
+            guard authManager.validateWebSession(sid) != nil else {
+                return jsonResponse(401, ["error": "Nicht angemeldet."])
+            }
+            let json = (try? JSONSerialization.jsonObject(with: body) as? [String: Any]) ?? [:]
+            let keepCurrent = (json["keepCurrent"] as? Bool) ?? false
+            authManager.terminateAllWebSessions(exceptId: keepCurrent ? sid : nil)
+            var extra: [(String, String)] = [("Cache-Control", "no-store")]
+            if !keepCurrent {
+                extra.append(("Set-Cookie", Self.makeCookie(name: "macremote_sid", value: "", maxAge: 0, secure: secureCookie)))
+            }
+            return jsonResponse(200, ["ok": true], extraHeaders: extra)
+        }
+
+        if method == "POST" && cleanPath == "/api/auth/logout" {
+            if let sid = cookies["macremote_sid"] {
+                _ = authManager.terminateWebSession(id: sid)
+            }
+            let clearSid = Self.makeCookie(name: "macremote_sid", value: "", maxAge: 0, secure: secureCookie)
+            let clearPre = Self.makeCookie(name: "macremote_preauth", value: "", maxAge: 0, secure: secureCookie)
+            return jsonResponse(200, ["ok": true], extraHeaders: [
+                ("Set-Cookie", clearSid),
+                ("Set-Cookie", clearPre),
+                ("Cache-Control", "no-store")
+            ])
+        }
+
+        // Local LAN PIN Pairing (strictly restricted to direct private LAN without proxy headers)
         if method == "POST" && cleanPath == "/api/auth/pair" {
+            guard Self.isDirectPrivateRequest(headers: headers, remoteIP: remoteIP) else {
+                return jsonResponse(403, ["error": "PIN-Anmeldung ist nur im direkten lokalen WLAN erlaubt."])
+            }
             guard let json = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
                   let pin = json["pin"] as? String else {
-                let err = try! JSONSerialization.data(withJSONObject: ["error": "PIN erforderlich."])
-                return (400, "application/json; charset=utf-8", corsHeaders(), err)
+                return jsonResponse(400, ["error": "PIN erforderlich."])
             }
             let deviceName = (json["deviceName"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
-            switch authManager.verifyPin(pin, clientIP: remoteIP) {
+            switch authManager.verifyPin(pin, clientIP: effectiveIP) {
             case .success(_):
-                let token = authManager.issueToken(deviceName: (deviceName?.isEmpty == false ? deviceName! : "Remote Device"))
-                let res = try! JSONSerialization.data(withJSONObject: ["token": token])
-                return (200, "application/json; charset=utf-8", corsHeaders(), res)
+                let token = authManager.issueToken(deviceName: (deviceName?.isEmpty == false ? deviceName! : "LAN Device"))
+                return jsonResponse(200, ["token": token])
             case .failure(let authErr):
-                let err = try! JSONSerialization.data(withJSONObject: ["error": authErr.localizedMessage])
-                return (401, "application/json; charset=utf-8", corsHeaders(), err)
+                return jsonResponse(401, ["error": authErr.localizedMessage])
             }
         }
 
         if method == "GET" && (cleanPath == "/api/ca.cer" || cleanPath == "/ca.cer") {
             if let der = certManager.caDerData {
                 return (200, "application/x-x509-ca-cert", [
-                    "Content-Disposition": "attachment; filename=\"MacRemoteCA.cer\""
+                    ("Content-Disposition", "attachment; filename=\"MacRemoteCA.cer\"")
                 ], der)
             }
-            return (404, "text/plain; charset=utf-8", [:], Data("CA certificate not generated".utf8))
+            return (404, "text/plain; charset=utf-8", [], Data("CA certificate not generated".utf8))
         }
 
         // Static web client files
         if method == "GET", let dist = webDistURL {
             var rel = cleanPath == "/" ? "index.html" : String(cleanPath.dropFirst())
-            // Prevent path traversal
             rel = rel.replacingOccurrences(of: "..", with: "")
             let candidate = dist.appendingPathComponent(rel)
             var isDir: ObjCBool = false
             if FileManager.default.fileExists(atPath: candidate.path, isDirectory: &isDir), !isDir.boolValue,
                let data = try? Data(contentsOf: candidate) {
                 let cache = rel.hasPrefix("assets/") ? "public, max-age=31536000, immutable" : "no-cache"
-                return (200, mimeType(for: candidate.pathExtension), ["Cache-Control": cache], data)
+                return (200, mimeType(for: candidate.pathExtension), [("Cache-Control", cache)], data)
             }
-            // SPA fallback for non-asset routes
             let indexURL = dist.appendingPathComponent("index.html")
             if !rel.contains("."), let idxData = try? Data(contentsOf: indexURL) {
-                return (200, "text/html; charset=utf-8", ["Cache-Control": "no-cache"], idxData)
+                return (200, "text/html; charset=utf-8", [("Cache-Control", "no-cache")], idxData)
             }
         }
 
@@ -231,18 +520,57 @@ final class HttpWebSocketServer {
             <p>Web-Client Build (web/dist) wurde nicht gefunden. Bitte <code>cd web && npm run build</code> ausführen.</p>
             </body></html>
             """
-            return (200, "text/html; charset=utf-8", [:], Data(html.utf8))
+            return (200, "text/html; charset=utf-8", [], Data(html.utf8))
         }
 
-        return (404, "text/plain; charset=utf-8", [:], Data("Not Found".utf8))
+        return (404, "text/plain; charset=utf-8", [], Data("Not Found".utf8))
     }
 
-    private func corsHeaders() -> [String: String] {
-        [
-            "Access-Control-Allow-Origin": "*",
-            "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-            "Access-Control-Allow-Headers": "Content-Type, Authorization"
-        ]
+    private func jsonResponse(_ status: Int, _ obj: Any, extraHeaders: [(String, String)] = []) -> (Int, String, [(String, String)], Data) {
+        let data = (try? JSONSerialization.data(withJSONObject: obj)) ?? Data("{}".utf8)
+        return (status, "application/json; charset=utf-8", extraHeaders, data)
+    }
+
+    static func parseCookies(_ header: String?) -> [String: String] {
+        guard let header else { return [:] }
+        var out: [String: String] = [:]
+        for pair in header.split(separator: ";") {
+            let parts = pair.split(separator: "=", maxSplits: 1)
+            if parts.count == 2 {
+                let k = parts[0].trimmingCharacters(in: .whitespaces)
+                let v = parts[1].trimmingCharacters(in: .whitespaces)
+                out[k] = v
+            }
+        }
+        return out
+    }
+
+    static func makeCookie(name: String, value: String, maxAge: Int, secure: Bool) -> String {
+        var parts = ["\(name)=\(value)", "Path=/", "HttpOnly", "SameSite=Strict", "Max-Age=\(maxAge)"]
+        if secure { parts.append("Secure") }
+        return parts.joined(separator: "; ")
+    }
+
+    static func effectiveClientIP(headers: [String: String], remoteIP: String) -> String {
+        if let fwd = headers["x-forwarded-for"]?.split(separator: ",").first {
+            return String(fwd).trimmingCharacters(in: .whitespaces)
+        }
+        return remoteIP
+    }
+
+    static func isLoopbackIP(_ ip: String) -> Bool {
+        ip == "127.0.0.1" || ip == "::1" || ip.hasPrefix("127.") || ip == "::ffff:127.0.0.1"
+    }
+
+    static func isDirectPrivateRequest(headers: [String: String], remoteIP: String) -> Bool {
+        guard headers["x-forwarded-for"] == nil && headers["x-forwarded-host"] == nil else {
+            return false
+        }
+        return isLoopbackIP(remoteIP)
+            || remoteIP.hasPrefix("192.168.")
+            || remoteIP.hasPrefix("10.")
+            || remoteIP.hasPrefix("172.")
+            || remoteIP.hasPrefix("fe80:")
     }
 
     private func mimeType(for ext: String) -> String {
@@ -273,6 +601,9 @@ private final class WebSocketClientConnection {
     private var buffer = Data()
     private var isWebSocket = false
     private(set) var isAuthenticated = false
+    private(set) var webSessionId: String?
+    private var authenticatedVia2FA = false
+    private var upgradeHeaders: [String: String] = [:]
     private var deviceName = "Unknown Device"
     private var deviceType = "other"
     private var clientCapabilities: ClientCapabilitiesPayload?
@@ -374,7 +705,7 @@ private final class WebSocketClientConnection {
         let contentLength = Int(headers["content-length"] ?? "0") ?? 0
         let bodyStart = headerEndRange.upperBound
         if buffer.count < bodyStart + contentLength {
-            return // wait for full request body
+            return
         }
 
         let body = buffer.subdata(in: bodyStart..<(bodyStart + contentLength))
@@ -383,6 +714,7 @@ private final class WebSocketClientConnection {
         if headers["upgrade"]?.lowercased() == "websocket",
            let wsKey = headers["sec-websocket-key"],
            path.hasPrefix("/ws") {
+            upgradeHeaders = headers
             upgradeToWebSocket(wsKey: wsKey)
             return
         }
@@ -489,13 +821,13 @@ private final class WebSocketClientConnection {
             buffer.removeSubrange(..<(buffer.startIndex + totalNeeded))
 
             switch opcode {
-            case 0x1: // Text frame
+            case 0x1:
                 handleWebSocketText(payload)
-            case 0x8: // Close
+            case 0x8:
                 sendRawFrame(opcode: 0x8, payload: Data())
                 cleanup()
                 return
-            case 0x9: // Ping -> Pong
+            case 0x9:
                 sendRawFrame(opcode: 0xA, payload: payload)
             default:
                 break
@@ -545,29 +877,51 @@ private final class WebSocketClientConnection {
                 self.clientCapabilities = try? JSONDecoder().decode(ClientCapabilitiesPayload.self, from: capData)
             }
 
-            if let token = json["token"] as? String,
-               let _ = authManager.verifyToken(token) {
-                completeAuth(token: token)
+            // 1. Prefer HttpOnly Cookie Web Session (2FA Passkey + Argon2id)
+            let cookies = HttpWebSocketServer.parseCookies(upgradeHeaders["cookie"])
+            if let sid = cookies["macremote_sid"],
+               let webSess = authManager.validateWebSession(sid) {
+                self.webSessionId = webSess.id
+                self.deviceName = webSess.deviceName
+                self.authenticatedVia2FA = true
+                completeAuth(token: "")
                 return
             }
 
-            if let pin = json["pin"] as? String {
-                switch authManager.verifyPin(pin, clientIP: remoteIP) {
-                case .success(_):
-                    let fresh = authManager.issueToken(deviceName: self.deviceName)
-                    completeAuth(token: fresh)
-                case .failure(let err):
-                    sendJSON(["type": "auth_error", "message": err.localizedMessage])
+            // 2. Fallback: LAN-only PIN/Token (only allowed on direct private LAN without proxy headers)
+            let allowPin = HttpWebSocketServer.isDirectPrivateRequest(headers: upgradeHeaders, remoteIP: remoteIP)
+            if allowPin {
+                if let token = json["token"] as? String,
+                   authManager.verifyToken(token) != nil {
+                    completeAuth(token: token)
+                    return
                 }
-                return
+                if let pin = json["pin"] as? String {
+                    let effectiveIP = HttpWebSocketServer.effectiveClientIP(headers: upgradeHeaders, remoteIP: remoteIP)
+                    switch authManager.verifyPin(pin, clientIP: effectiveIP) {
+                    case .success(_):
+                        let fresh = authManager.issueToken(deviceName: self.deviceName)
+                        completeAuth(token: fresh)
+                    case .failure(let err):
+                        sendJSON(["type": "auth_error", "message": err.localizedMessage])
+                    }
+                    return
+                }
             }
 
-            sendJSON(["type": "auth_error", "message": "Authentifizierung mit PIN oder gültigem Token erforderlich."])
+            sendJSON(["type": "auth_error", "message": "Authentifizierung über Login + Passkey erforderlich."])
             return
         }
 
         guard isAuthenticated else {
             sendJSON(["type": "auth_error", "message": "Nicht authentifiziert."])
+            return
+        }
+
+        // Re-verify active web session if authenticated via cookie
+        if let sid = webSessionId, authManager.validateWebSession(sid) == nil {
+            sendJSON(["type": "session_terminated", "reason": "Sitzung abgelaufen oder beendet."])
+            cleanup()
             return
         }
 
@@ -579,11 +933,13 @@ private final class WebSocketClientConnection {
                let decoded = try? JSONDecoder().decode(StreamConfigPayload.self, from: cfgData) {
                 streamCfg = decoded
             }
+            let effectiveIP = HttpWebSocketServer.effectiveClientIP(headers: upgradeHeaders, remoteIP: remoteIP)
             webRTCManager.startSession(
                 sessionId: id,
                 deviceName: deviceName,
                 deviceType: deviceType,
-                clientIP: remoteIP,
+                clientIP: effectiveIP,
+                bypassManualApproval: authenticatedVia2FA,
                 config: streamCfg,
                 clientCapabilities: clientCapabilities,
                 sendSignal: { [weak self] msg in
@@ -620,7 +976,7 @@ private final class WebSocketClientConnection {
 
     private func completeAuth(token: String) {
         isAuthenticated = true
-        guard let info = server?.buildPublicInfo(requestHost: nil, isTLS: isTLS),
+        guard let info = server?.buildPublicInfo(headers: upgradeHeaders, remoteIP: remoteIP, isTLS: isTLS),
               let infoData = try? JSONEncoder().encode(info),
               let infoObj = try? JSONSerialization.jsonObject(with: infoData) else { return }
         sendJSON([
@@ -636,7 +992,10 @@ private final class WebSocketClientConnection {
         case 204: return "No Content"
         case 400: return "Bad Request"
         case 401: return "Unauthorized"
+        case 403: return "Forbidden"
         case 404: return "Not Found"
+        case 409: return "Conflict"
+        case 429: return "Too Many Requests"
         default: return "OK"
         }
     }

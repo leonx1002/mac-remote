@@ -13,9 +13,19 @@ let package = Package(
         .package(url: "https://github.com/stasel/WebRTC.git", exact: "159.0.0")
     ],
     targets: [
+        .target(
+            name: "CArgon2",
+            path: "Sources/CArgon2",
+            publicHeadersPath: "include",
+            cSettings: [
+                .headerSearchPath("."),
+                .headerSearchPath("blake2")
+            ]
+        ),
         .executableTarget(
             name: "MacRemoteHost",
             dependencies: [
+                "CArgon2",
                 .product(name: "WebRTC", package: "WebRTC")
             ],
             linkerSettings: [

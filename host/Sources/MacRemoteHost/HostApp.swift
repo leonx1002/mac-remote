@@ -19,6 +19,12 @@ final class HostAppState: ObservableObject, WebRTCManagerObserver {
     @Published var turnUsername: String = ""
     @Published var turnCredential: String = ""
     @Published var turnSavedMessage: String?
+    @Published var accountConfigured: Bool = false
+    @Published var accountUsername: String = ""
+    @Published var accountPasswordInput: String = ""
+    @Published var accountSavedMessage: String?
+    @Published var passkeyCount: Int = 0
+    @Published var remoteAccess: RemoteAccessStatus?
 
     private let configStore: ConfigStore
     private let authManager: AuthManager
@@ -52,7 +58,7 @@ final class HostAppState: ObservableObject, WebRTCManagerObserver {
     }
 
     func refresh() {
-        let info = server.buildPublicInfo(requestHost: nil, isTLS: false)
+        let info = server.buildPublicInfo()
         pairingPin = authManager.pairingPin
         httpUrl = info.urls.http ?? ""
         httpsUrl = info.urls.https ?? ""
@@ -60,6 +66,26 @@ final class HostAppState: ObservableObject, WebRTCManagerObserver {
         screenRecordingGranted = info.screenRecordingGranted
         accessibilityGranted = info.accessibilityGranted
         activeSessions = webRTCManager.activeSessions()
+        accountConfigured = authManager.isAccountConfigured
+        accountUsername = authManager.configuredUsername ?? ""
+        passkeyCount = authManager.enrolledPasskeyCount
+        remoteAccess = info.remoteAccess
+    }
+
+    func saveAccountCredentials() {
+        let u = accountUsername.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !u.isEmpty, accountPasswordInput.count >= 8 else {
+            accountSavedMessage = "Benutzername + min. 8 Zeichen Passwort nötig."
+            return
+        }
+        if authManager.setCredentials(username: u, password: accountPasswordInput) {
+            accountPasswordInput = ""
+            accountConfigured = true
+            accountSavedMessage = "Argon2id-Konto gespeichert."
+            server.broadcastHostStatus()
+        } else {
+            accountSavedMessage = "Fehler beim Speichern."
+        }
     }
 
     func refreshPermissions() {
@@ -313,6 +339,41 @@ struct HostControlView: View {
                 get: { state.launchAtLogin },
                 set: { state.toggleLaunchAtLogin($0) }
             ))
+
+            DisclosureGroup("Konto & Fernzugriff (Argon2id / Passkey / Tailscale)") {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text(state.accountConfigured ? "Konto aktiv: \(state.accountUsername) • \(state.passkeyCount) Passkey(s)" : "Noch kein Login-Konto eingerichtet")
+                        .font(.caption)
+                        .foregroundStyle(state.accountConfigured ? .green : .orange)
+                    HStack {
+                        TextField("Benutzername / E-Mail", text: $state.accountUsername)
+                            .textFieldStyle(.roundedBorder)
+                        SecureField("Neues Passwort (min. 8)", text: $state.accountPasswordInput)
+                            .textFieldStyle(.roundedBorder)
+                    }
+                    HStack {
+                        if let msg = state.accountSavedMessage {
+                            Text(msg).font(.caption).foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Button("Konto speichern") { state.saveAccountCredentials() }
+                    }
+                    if let ra = state.remoteAccess {
+                        Divider()
+                        if let tsUrl = ra.tailscaleUrl {
+                            Text("Tailscale: \(tsUrl) (\(ra.funnelActive ? "Funnel aktiv" : "nur Tailnet"))")
+                                .font(.caption)
+                                .textSelection(.enabled)
+                        } else {
+                            Text("Tailscale nicht aktiv • Funnel-Befehl: \(ra.recommendedFunnelCommand)")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .textSelection(.enabled)
+                        }
+                    }
+                }
+                .padding(.top, 6)
+            }
 
             DisclosureGroup("Internet / TURN-Server (optional)") {
                 VStack(alignment: .leading, spacing: 6) {

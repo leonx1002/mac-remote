@@ -1,8 +1,10 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Activity,
+  BarChart3,
   ChevronDown,
   ChevronUp,
+  Clipboard,
   Keyboard,
   Maximize2,
   Minimize2,
@@ -30,6 +32,8 @@ interface Props {
   statusMessage: string;
   onDisconnect: () => void;
   onOpenSettings: () => void;
+  onOpenBenchmark: () => void;
+  onSyncClipboard: () => void;
   onUpdateConfig: (patch: Partial<StreamConfig>) => void;
   sendBinaryInput: (buf: ArrayBuffer) => void;
   sendControlMessage: (payload: Record<string, unknown>) => void;
@@ -48,6 +52,8 @@ export const RemoteStage: React.FC<Props> = ({
   statusMessage,
   onDisconnect,
   onOpenSettings,
+  onOpenBenchmark,
+  onSyncClipboard,
   onUpdateConfig,
   sendBinaryInput,
   sendControlMessage,
@@ -252,7 +258,12 @@ export const RemoteStage: React.FC<Props> = ({
       return;
     }
     const { xNorm, yNorm } = normalizeClientCoords(e.clientX, e.clientY);
-    scheduleAbsMove(xNorm, yNorm, e.buttons);
+    if (config.profile === 'gaming' || config.streamingMode === 'low-latency') {
+      // Direct immediate send for ultra-low input latency without waiting for next rAF tick
+      sendBinaryInput(encodeMouseMoveAbs(xNorm, yNorm, e.buttons));
+    } else {
+      scheduleAbsMove(xNorm, yNorm, e.buttons);
+    }
   };
 
   const handlePointerDown = (e: React.PointerEvent<HTMLVideoElement>) => {
@@ -501,12 +512,28 @@ export const RemoteStage: React.FC<Props> = ({
                 <span className="hide-sm">Tastatur</span>
               </button>
               <button
+                className="pill-btn"
+                onClick={onSyncClipboard}
+                title="Zwischenablage an Mac senden"
+              >
+                <Clipboard size={15} />
+                <span className="hide-sm">Clipboard</span>
+              </button>
+              <button
                 className={`pill-btn ${config.performanceOverlay ? 'active' : ''}`}
                 onClick={() => onUpdateConfig({ performanceOverlay: !config.performanceOverlay })}
                 title="Performance-Statistiken"
               >
                 <Activity size={15} />
                 <span className="hide-sm">Stats</span>
+              </button>
+              <button
+                className="pill-btn"
+                onClick={onOpenBenchmark}
+                title="Benchmark & Profilvergleich"
+              >
+                <BarChart3 size={15} />
+                <span className="hide-sm">Test</span>
               </button>
               <button
                 className="pill-btn"

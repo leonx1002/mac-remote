@@ -33,11 +33,15 @@ struct HostPublicInfoPayload: Codable {
     let version: String
     let online: Bool
     let requiresApproval: Bool
+    let authConfigured: Bool
+    let passkeyCount: Int
+    let allowLocalPin: Bool
     let screenRecordingGranted: Bool
     let accessibilityGranted: Bool
     let activeSessionsCount: Int
     let capabilities: HostCapabilitiesPayload
     let urls: HostUrlsPayload
+    let remoteAccess: RemoteAccessStatus
     let iceServers: [IceServerConfig]
 }
 
