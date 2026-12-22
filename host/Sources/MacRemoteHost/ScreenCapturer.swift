@@ -166,7 +166,7 @@ final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         config.height = profile.height
         config.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
         config.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(profile.fps))
-        config.queueDepth = 3
+        config.queueDepth = 2
         config.showsCursor = profile.showsCursor
         config.scalesToFit = true
         config.capturesAudio = false

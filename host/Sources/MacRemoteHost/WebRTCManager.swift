@@ -124,7 +124,8 @@ final class WebRTCManager: NSObject, ScreenCapturerDelegate {
             encoderFactory: self.encoderFactory,
             decoderFactory: RTCDefaultVideoDecoderFactory()
         )
-        self.videoSource = self.factory.videoSource(forScreenCast: true)
+        // Use real-time video mode (forScreenCast: false) so WebRTC does not enforce a 1.5s screenshare jitter buffer or throttle FPS
+        self.videoSource = self.factory.videoSource(forScreenCast: false)
         self.videoTrack = self.factory.videoTrack(with: self.videoSource, trackId: "mac-screen-video")
 
         super.init()
@@ -384,9 +385,9 @@ final class WebRTCManager: NSObject, ScreenCapturerDelegate {
         case "1440p": targetMaxHeight = 1440
         case "4k": targetMaxHeight = 2160
         default:
-            // Auto: match client viewport up to native display, capped nicely at 1440p for smooth 60fps on 2018 MBP unless 4K native matches
+            // Auto: cap at 1080p for consistent 60fps & minimal Wi-Fi/encode latency on 2018 Intel MBP; user can pick 1440p manually
             let clientH = Int(Double(caps?.maxHeight ?? 1080) * min(2.0, caps?.dpr ?? 1.0))
-            targetMaxHeight = min(dispH, max(720, min(1440, clientH)))
+            targetMaxHeight = min(dispH, max(720, min(1080, clientH)))
         }
 
         let clampedH = min(dispH, Int(Double(targetMaxHeight) * scale))
@@ -416,15 +417,15 @@ final class WebRTCManager: NSObject, ScreenCapturerDelegate {
         }
         let base: Int
         switch config.resolution {
-        case "720p": base = 8_000
-        case "1080p": base = 16_000
-        case "1440p": base = 24_000
-        case "4k": base = 36_000
-        default: base = 18_000
+        case "720p": base = 6_000
+        case "1080p": base = 11_000
+        case "1440p": base = 17_000
+        case "4k": base = 26_000
+        default: base = 10_000
         }
         switch config.streamingMode {
-        case "low-latency": return Int(Double(base) * 0.85)
-        case "high-quality": return Int(Double(base) * 1.35)
+        case "low-latency": return Int(Double(base) * 0.82)
+        case "high-quality": return Int(Double(base) * 1.45)
         default: return base
         }
     }
@@ -719,6 +720,7 @@ private final class PeerSession: NSObject, RTCPeerConnectionDelegate, RTCDataCha
     func applyEncodingParameters(maxBitrateBps: Int, minBitrateBps: Int, maxFramerate: Int) {
         guard let sender = videoSender else { return }
         let params = sender.parameters
+        params.degradationPreference = NSNumber(value: RTCDegradationPreference.maintainFramerate.rawValue)
         for enc in params.encodings {
             enc.maxBitrateBps = NSNumber(value: maxBitrateBps)
             enc.minBitrateBps = NSNumber(value: minBitrateBps)
@@ -727,7 +729,7 @@ private final class PeerSession: NSObject, RTCPeerConnectionDelegate, RTCDataCha
             enc.bitratePriority = 4.0
         }
         sender.parameters = params
-        peerConnection?.setBweMinBitrateBps(NSNumber(value: minBitrateBps), currentBitrateBps: NSNumber(value: max(minBitrateBps, min(maxBitrateBps, 8_000_000))), maxBitrateBps: NSNumber(value: maxBitrateBps))
+        peerConnection?.setBweMinBitrateBps(NSNumber(value: minBitrateBps), currentBitrateBps: NSNumber(value: max(minBitrateBps, min(maxBitrateBps, 6_000_000))), maxBitrateBps: NSNumber(value: maxBitrateBps))
     }
 
     func updateEncodeHints(encodeMs: Double, captureFps: Double) {
@@ -811,23 +813,29 @@ private final class PeerSession: NSObject, RTCPeerConnectionDelegate, RTCDataCha
         }
         guard !h264Pts.isEmpty else { return sdp }
 
-        for i in lines.indices where lines[i].hasPrefix("m=video ") {
-            let comps = lines[i].split(separator: " ").map(String.init)
-            guard comps.count > 3 else { break }
-            let header = comps[0...2]
-            let allPts = Array(comps[3...])
-            var prioritized: [String] = []
-            for pt in h264Pts where allPts.contains(pt) {
-                prioritized.append(pt)
-                if let rtx = rtxMap[pt], allPts.contains(rtx) {
-                    prioritized.append(rtx)
+        for i in lines.indices {
+            if lines[i].hasPrefix("a=fmtp:") {
+                let pt = String(lines[i].dropFirst("a=fmtp:".count).split(separator: " ").first ?? "")
+                if h264Pts.contains(pt) && !lines[i].contains("x-google-start-bitrate") {
+                    lines[i] += ";x-google-min-bitrate=1500;x-google-start-bitrate=6000;x-google-max-bitrate=25000"
                 }
+            } else if lines[i].hasPrefix("m=video ") {
+                let comps = lines[i].split(separator: " ").map(String.init)
+                guard comps.count > 3 else { continue }
+                let header = comps[0...2]
+                let allPts = Array(comps[3...])
+                var prioritized: [String] = []
+                for pt in h264Pts where allPts.contains(pt) {
+                    prioritized.append(pt)
+                    if let rtx = rtxMap[pt], allPts.contains(rtx) {
+                        prioritized.append(rtx)
+                    }
+                }
+                for pt in allPts where !prioritized.contains(pt) {
+                    prioritized.append(pt)
+                }
+                lines[i] = (Array(header) + prioritized).joined(separator: " ")
             }
-            for pt in allPts where !prioritized.contains(pt) {
-                prioritized.append(pt)
-            }
-            lines[i] = (Array(header) + prioritized).joined(separator: " ")
-            break
         }
         return lines.joined(separator: "\r\n")
     }
