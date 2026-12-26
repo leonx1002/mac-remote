@@ -228,9 +228,13 @@ async function main() {
 
     // Wait for LoginView
     let bodyText = '';
-    for (let i = 0; i < 20; i++) {
-      bodyText = await cdp.evalJS(`document.body.innerText`);
-      if (bodyText.includes('Mac Remote') && bodyText.includes('Anmelden')) break;
+    for (let i = 0; i < 30; i++) {
+      try {
+        bodyText = (await cdp.evalJS(`document.body ? document.body.innerText : ''`)) || '';
+        if (bodyText.includes('Mac Remote') && bodyText.includes('Anmelden')) break;
+      } catch {
+        // Initial navigation context may still be initializing
+      }
       await sleep(250);
     }
     assert.ok(bodyText.includes('Anmelden'), `Expected LoginView, got: ${bodyText}`);

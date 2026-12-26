@@ -119,6 +119,8 @@ Im Stream kannst du oben rechts das erweiterte **Performance-Dashboard** einblen
   Der WebAuthn-Standard erlaubt Passkeys aus Sicherheitsgründen nur über **`https://`** (z. B. `https://<mac-ip>:8443` mit installiertem CA-Zertifikat oder über **Tailscale Funnel**).
 - **Kann ich die App automatisch beim Mac-Start ausführen lassen?**
   Ja! Im **Mac Remote**-Fenster gibt es den Schalter **„Automatisch beim macOS-Start ausführen“**.
+- **Wie aktualisiere ich Mac Remote auf neue Versionen?**
+  Klicke im **Mac Remote**-Fenster (oder im Menüleisten-Symbol) auf **„Update suchen & installieren“**. Die App prüft das neueste GitHub-Release, lädt das signierte Universal-Paket direkt herunter, prüft SHA-256-Prüfsumme und Code-Signatur und startet danach automatisch die neue Version. (Deine gespeicherten Konten, Passkeys und Zertifikate in `~/.macremote/` bleiben erhalten.)
 
 ---
 

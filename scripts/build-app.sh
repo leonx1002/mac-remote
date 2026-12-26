@@ -7,6 +7,9 @@ HOST_DIR="$ROOT_DIR/host"
 DIST_DIR="$ROOT_DIR/dist"
 APP_DIR="$DIST_DIR/MacRemote.app"
 BUILD_CONFIG="${MAC_REMOTE_CONFIG:-release}"
+DEFAULT_VERSION="$(tr -d '[:space:]' < "$ROOT_DIR/VERSION" 2>/dev/null || echo "2.4.0")"
+APP_VERSION="${MAC_REMOTE_VERSION:-$DEFAULT_VERSION}"
+BUILD_NUMBER="$(echo "$APP_VERSION" | awk -F. '{ printf "%d", (($1 + 0) * 10000) + (($2 + 0) * 100) + ($3 + 0) }')"
 
 echo "[1/4] Web-Client bauen..."
 cd "$WEB_DIR"
@@ -48,7 +51,7 @@ if ! otool -l "$APP_DIR/Contents/MacOS/MacRemoteHost" | grep -q "@executable_pat
   install_name_tool -add_rpath "@executable_path/../Frameworks" "$APP_DIR/Contents/MacOS/MacRemoteHost"
 fi
 
-cat > "$APP_DIR/Contents/Info.plist" <<'PLIST'
+cat > "$APP_DIR/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -70,9 +73,9 @@ cat > "$APP_DIR/Contents/Info.plist" <<'PLIST'
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
-  <string>2.0.0</string>
+  <string>$APP_VERSION</string>
   <key>CFBundleVersion</key>
-  <string>2</string>
+  <string>$BUILD_NUMBER</string>
   <key>LSMinimumSystemVersion</key>
   <string>13.0</string>
   <key>NSHighResolutionCapable</key>

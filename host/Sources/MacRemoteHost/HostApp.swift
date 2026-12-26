@@ -27,6 +27,10 @@ final class HostAppState: ObservableObject, WebRTCManagerObserver {
     @Published var remoteAccess: RemoteAccessStatus?
     @Published var funnelMessage: String?
     @Published var confirmDeleteAccounts: Bool = false
+    @Published var updatePhase: AppUpdatePhase = .idle
+    @Published var currentVersion: String = AppUpdater.currentVersion
+
+    private let appUpdater = AppUpdater()
 
     private let configStore: ConfigStore
     private let authManager: AuthManager
@@ -196,6 +200,20 @@ final class HostAppState: ObservableObject, WebRTCManagerObserver {
         }
     }
 
+    func checkAndInstallUpdate() {
+        guard !updatePhase.isBusy else { return }
+        appUpdater.checkAndInstallUpdate(
+            onPhaseChange: { [weak self] phase in
+                DispatchQueue.main.async {
+                    self?.updatePhase = phase
+                }
+            },
+            beforeTerminate: { [weak self] in
+                self?.webRTCManager.disconnectAll(reason: "Host wird auf neue Version aktualisiert.")
+            }
+        )
+    }
+
     // MARK: - WebRTCManagerObserver
     func webRTCManagerDidUpdateSessions(_ sessions: [ActiveClientSessionInfo]) {
         DispatchQueue.main.async {
@@ -221,13 +239,31 @@ final class HostAppState: ObservableObject, WebRTCManagerObserver {
 struct HostControlView: View {
     @ObservedObject var state: HostAppState
 
+    private var updateStatusColor: Color {
+        switch state.updatePhase {
+        case .error: return .red
+        case .upToDate: return .green
+        default: return .secondary
+        }
+    }
+
     var body: some View {
+        ScrollView {
         VStack(alignment: .leading, spacing: 16) {
             // Header
             HStack {
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("Mac Remote Host")
-                        .font(.system(size: 20, weight: .semibold))
+                    HStack(spacing: 6) {
+                        Text("Mac Remote Host")
+                            .font(.system(size: 20, weight: .semibold))
+                        Text("v\(state.currentVersion)")
+                            .font(.caption.monospaced())
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2)
+                            .background(Color.primary.opacity(0.08))
+                            .clipShape(Capsule())
+                    }
                     Text("\(SystemCapabilities.hostName()) • \(SystemCapabilities.macModel())")
                         .font(.caption)
                         .foregroundStyle(.secondary)
@@ -362,6 +398,45 @@ struct HostControlView: View {
                         state.relaunchApp()
                     }
                     .controlSize(.small)
+                }
+            }
+            .padding(12)
+            .background(Color.primary.opacity(0.05))
+            .clipShape(RoundedRectangle(cornerRadius: 12))
+
+            // GitHub App Update
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 10) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("App-Update (GitHub)")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                        Text(state.updatePhase.statusText)
+                            .font(.caption)
+                            .foregroundStyle(updateStatusColor)
+                            .lineLimit(2)
+                    }
+                    Spacer()
+                    Button {
+                        state.checkAndInstallUpdate()
+                    } label: {
+                        HStack(spacing: 5) {
+                            if state.updatePhase.isBusy {
+                                ProgressView()
+                                    .controlSize(.small)
+                            } else {
+                                Image(systemName: "arrow.triangle.2.circlepath")
+                            }
+                            Text(state.updatePhase.isBusy ? "Aktualisiert…" : "Update suchen & installieren")
+                        }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .disabled(state.updatePhase.isBusy)
+                }
+                if case .downloading(_, let progress) = state.updatePhase {
+                    ProgressView(value: progress)
+                        .progressViewStyle(.linear)
                 }
             }
             .padding(12)
@@ -505,7 +580,8 @@ struct HostControlView: View {
             }
         }
         .padding(20)
-        .frame(width: 470)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        }
     }
 }
 
@@ -533,6 +609,7 @@ final class HostAppDelegate: NSObject, NSApplicationDelegate {
         item.button?.image = NSImage(systemSymbolName: "display.and.arrow.down", accessibilityDescription: "Mac Remote")
         let menu = NSMenu()
         menu.addItem(NSMenuItem(title: "Mac Remote Status öffnen", action: #selector(openControlWindowAction), keyEquivalent: "o"))
+        menu.addItem(NSMenuItem(title: "Nach Update suchen & installieren…", action: #selector(checkForUpdatesAction), keyEquivalent: "u"))
         menu.addItem(NSMenuItem(title: "Alle Sitzungen trennen", action: #selector(disconnectAllAction), keyEquivalent: "d"))
         menu.addItem(.separator())
         menu.addItem(NSMenuItem(title: "Mac Remote beenden", action: #selector(quitAction), keyEquivalent: "q"))
@@ -543,6 +620,11 @@ final class HostAppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func openControlWindowAction() {
         openControlWindow()
+    }
+
+    @objc private func checkForUpdatesAction() {
+        openControlWindow()
+        state.checkAndInstallUpdate()
     }
 
     @objc private func disconnectAllAction() {
@@ -562,8 +644,8 @@ final class HostAppDelegate: NSObject, NSApplicationDelegate {
         }
         let hosting = NSHostingView(rootView: HostControlView(state: state))
         let win = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 470, height: 520),
-            styleMask: [.titled, .closable, .miniaturizable],
+            contentRect: NSRect(x: 0, y: 0, width: 490, height: 610),
+            styleMask: [.titled, .closable, .miniaturizable, .resizable],
             backing: .buffered,
             defer: false
         )
