@@ -96,6 +96,7 @@ export function defaultStreamConfig(): StreamConfig {
     manualBitrateKbps: 14000,
     streamingMode: 'low-latency',
     codec: 'h264',
+    upscaling: 'auto',
     hardwareEncoding: true,
     touchMode: touch,
     performanceOverlay: true,

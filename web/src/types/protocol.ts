@@ -4,7 +4,16 @@ export type BitrateMode = 'auto' | 'manual';
 export type StreamingMode = 'low-latency' | 'balanced' | 'high-quality';
 export type StreamingProfile = 'remote-work' | 'gaming' | 'high-quality';
 export type CodecPreference = 'auto' | 'h264' | 'h264-baseline' | 'vp9' | 'av1' | 'vp8' | 'hevc';
+export type UpscalingMode = 'auto' | 'off' | 'cas' | 'lanczos-cas';
 export type DeviceType = 'ipad' | 'iphone' | 'mac' | 'windows' | 'other';
+
+export interface GpuUpscaleCapabilities {
+  supported: boolean;
+  hardwareAccelerated: boolean;
+  webgpuAvailable: boolean;
+  maxTextureSize: number;
+  renderer: string;
+}
 
 export interface StreamConfig {
   profile: StreamingProfile;
@@ -14,6 +23,7 @@ export interface StreamConfig {
   manualBitrateKbps: number;
   streamingMode: StreamingMode;
   codec: CodecPreference;
+  upscaling: UpscalingMode;
   hardwareEncoding: boolean;
   touchMode: boolean;
   hideRemoteCursor?: boolean;
@@ -165,6 +175,7 @@ export interface PerformanceMetrics {
   networkQuality: 'excellent' | 'good' | 'fair' | 'poor';
   iceCandidateType: string;
   cpuUsagePct: number;
+  upscaleLabel?: string;
 }
 
 export interface BenchmarkResult {

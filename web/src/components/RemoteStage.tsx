@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   BarChart3,
@@ -11,7 +11,12 @@ import {
   Power,
   Settings,
 } from 'lucide-react';
-import { PerformanceMetrics, StreamConfig } from '../types/protocol';
+import { PerformanceMetrics, StreamConfig, UpscalingMode } from '../types/protocol';
+import {
+  detectGpuUpscaleCapabilities,
+  resolveEffectiveUpscaleMode,
+  WebGL2GpuUpscaler,
+} from '../utils/gpuUpscaler';
 import {
   encodeMouseButton,
   encodeMouseMoveAbs,
@@ -60,7 +65,15 @@ export const RemoteStage: React.FC<Props> = ({
 }) => {
   const stageRef = useRef<HTMLDivElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const upscalerRef = useRef<WebGL2GpuUpscaler | null>(null);
   const hiddenInputRef = useRef<HTMLInputElement | null>(null);
+
+  const gpuCaps = useMemo(() => detectGpuUpscaleCapabilities(), []);
+  const [upscaleActive, setUpscaleActive] = useState(false);
+  const [upscaleLabel, setUpscaleLabel] = useState<string | undefined>(undefined);
+  const [upscaleFailed, setUpscaleFailed] = useState(false);
+  const [canvasCssSize, setCanvasCssSize] = useState<{ w: number; h: number }>({ w: 0, h: 0 });
 
   const [toolbarExpanded, setToolbarExpanded] = useState(true);
   const [isFullscreen, setIsFullscreen] = useState(false);
@@ -69,6 +82,222 @@ export const RemoteStage: React.FC<Props> = ({
   const [ripples, setRipples] = useState<TapRipple[]>([]);
   const rippleIdRef = useRef(0);
   const ipadHintShownRef = useRef(false);
+
+  const requestedUpscaling: UpscalingMode = config.upscaling ?? 'auto';
+
+  useEffect(() => {
+    setUpscaleFailed(false);
+  }, [requestedUpscaling]);
+
+  useEffect(() => {
+    const video = videoRef.current;
+    const canvas = canvasRef.current;
+    const stage = stageRef.current;
+
+    const deactivate = (label: string) => {
+      if (upscalerRef.current) {
+        upscalerRef.current.dispose();
+        upscalerRef.current = null;
+      }
+      setUpscaleActive(false);
+      setUpscaleLabel(label);
+    };
+
+    if (requestedUpscaling === 'off') {
+      deactivate('Aus');
+      return;
+    }
+    if (!gpuCaps.supported) {
+      deactivate('Aus (Kein WebGL2)');
+      return;
+    }
+    if (upscaleFailed || !video || !canvas || !stage) {
+      deactivate('Aus (Fallback)');
+      return;
+    }
+
+    let cancelled = false;
+    let rafId = 0;
+    let rvfcId = 0;
+    let lastDrawnVideoTime = -1;
+    let lastForceVersion = 0;
+    let renderedVersion = 0;
+    let lastLabel = '';
+    let lastCssW = 0;
+    let lastCssH = 0;
+    let lastActive = false;
+
+    type VideoWithRVFC = HTMLVideoElement & {
+      requestVideoFrameCallback?: (cb: () => void) => number;
+      cancelVideoFrameCallback?: (id: number) => void;
+    };
+    const rvfcVideo = video as VideoWithRVFC;
+
+    const computeLayout = () => {
+      const stageW = stage.clientWidth;
+      const stageH = stage.clientHeight;
+      const vw = video.videoWidth;
+      const vh = video.videoHeight;
+      if (stageW <= 0 || stageH <= 0 || vw <= 0 || vh <= 0) {
+        return null;
+      }
+      const containScale = Math.min(stageW / vw, stageH / vh);
+      const cssW = Math.max(1, Math.round(vw * containScale));
+      const cssH = Math.max(1, Math.round(vh * containScale));
+      const dpr = Math.min(2, Math.max(1, window.devicePixelRatio || 1));
+      let targetW = Math.max(1, Math.round(cssW * dpr));
+      let targetH = Math.max(1, Math.round(cssH * dpr));
+      const maxDim = Math.max(targetW, targetH);
+      if (maxDim > gpuCaps.maxTextureSize) {
+        const clamp = gpuCaps.maxTextureSize / maxDim;
+        targetW = Math.max(1, Math.round(targetW * clamp));
+        targetH = Math.max(1, Math.round(targetH * clamp));
+      }
+      return { vw, vh, cssW, cssH, targetW, targetH };
+    };
+
+    const setLabelSafe = (label: string) => {
+      if (label !== lastLabel) {
+        lastLabel = label;
+        setUpscaleLabel(label);
+      }
+    };
+
+    const setActiveSafe = (next: boolean) => {
+      if (next !== lastActive) {
+        lastActive = next;
+        setUpscaleActive(next);
+      }
+    };
+
+    const renderFrameOnce = (force: boolean) => {
+      if (cancelled) return;
+      if (video.readyState < 2 || video.videoWidth === 0 || video.videoHeight === 0) {
+        return;
+      }
+      const layout = computeLayout();
+      if (!layout) return;
+
+      if (layout.cssW !== lastCssW || layout.cssH !== lastCssH) {
+        lastCssW = layout.cssW;
+        lastCssH = layout.cssH;
+        setCanvasCssSize({ w: layout.cssW, h: layout.cssH });
+      }
+
+      const mode = resolveEffectiveUpscaleMode(
+        requestedUpscaling,
+        gpuCaps,
+        layout.vw,
+        layout.vh,
+        layout.targetW,
+        layout.targetH
+      );
+
+      if (mode === 'off') {
+        setLabelSafe(
+          !gpuCaps.hardwareAccelerated && requestedUpscaling === 'auto'
+            ? 'Aus (Software-GPU)'
+            : 'Aus (1:1 Nativ)'
+        );
+        setActiveSafe(false);
+        return;
+      }
+
+      if (!force && lastDrawnVideoTime === video.currentTime && renderedVersion === lastForceVersion) {
+        return;
+      }
+
+      try {
+        if (!upscalerRef.current) {
+          upscalerRef.current = new WebGL2GpuUpscaler(canvas);
+        }
+        upscalerRef.current.renderFrame(
+          video,
+          layout.targetW,
+          layout.targetH,
+          mode,
+          mode === 'lanczos-cas' ? 0.55 : 0.45
+        );
+        lastDrawnVideoTime = video.currentTime;
+        renderedVersion = lastForceVersion;
+        const label =
+          mode === 'lanczos-cas'
+            ? `Bicubic+CAS (${layout.vw}×${layout.vh} → ${layout.targetW}×${layout.targetH})`
+            : `CAS (${layout.targetW}×${layout.targetH})`;
+        setLabelSafe(label);
+        setActiveSafe(true);
+      } catch {
+        setActiveSafe(false);
+        setLabelSafe('Aus (Fallback)');
+        setUpscaleFailed(true);
+      }
+    };
+
+    const scheduleRedraw = () => {
+      lastForceVersion += 1;
+      if (rafId === 0) {
+        rafId = window.requestAnimationFrame(() => {
+          rafId = 0;
+          renderFrameOnce(true);
+        });
+      }
+    };
+
+    const onVideoFrame = () => {
+      if (cancelled) return;
+      renderFrameOnce(true);
+      if (typeof rvfcVideo.requestVideoFrameCallback === 'function') {
+        rvfcId = rvfcVideo.requestVideoFrameCallback(onVideoFrame);
+      }
+    };
+
+    let pollRafId = 0;
+    const pollLoop = () => {
+      if (cancelled) return;
+      renderFrameOnce(false);
+      pollRafId = window.requestAnimationFrame(pollLoop);
+    };
+
+    if (typeof rvfcVideo.requestVideoFrameCallback === 'function') {
+      rvfcId = rvfcVideo.requestVideoFrameCallback(onVideoFrame);
+      scheduleRedraw();
+    } else {
+      pollRafId = window.requestAnimationFrame(pollLoop);
+    }
+
+    const resizeObserver =
+      typeof ResizeObserver !== 'undefined'
+        ? new ResizeObserver(() => scheduleRedraw())
+        : null;
+    resizeObserver?.observe(stage);
+
+    const onContextLost = (e: Event) => {
+      e.preventDefault();
+      setActiveSafe(false);
+      setLabelSafe('Aus (Kontextverlust)');
+      setUpscaleFailed(true);
+    };
+    canvas.addEventListener('webglcontextlost', onContextLost);
+    video.addEventListener('loadeddata', scheduleRedraw);
+    video.addEventListener('resize', scheduleRedraw);
+
+    return () => {
+      cancelled = true;
+      resizeObserver?.disconnect();
+      canvas.removeEventListener('webglcontextlost', onContextLost);
+      video.removeEventListener('loadeddata', scheduleRedraw);
+      video.removeEventListener('resize', scheduleRedraw);
+      if (rafId) window.cancelAnimationFrame(rafId);
+      if (pollRafId) window.cancelAnimationFrame(pollRafId);
+      if (rvfcId && typeof rvfcVideo.cancelVideoFrameCallback === 'function') {
+        rvfcVideo.cancelVideoFrameCallback(rvfcId);
+      }
+      if (upscalerRef.current) {
+        upscalerRef.current.dispose();
+        upscalerRef.current = null;
+      }
+    };
+  }, [requestedUpscaling, gpuCaps, upscaleFailed]);
 
   const isIPadClient =
     /iPad/i.test(navigator.userAgent || '') ||
@@ -472,9 +701,23 @@ export const RemoteStage: React.FC<Props> = ({
   return (
     <div className="stream-root hide-cursor-zone" ref={stageRef}>
       <div className="stream-stage hide-cursor">
+        <canvas
+          ref={canvasRef}
+          className="upscale-canvas hide-cursor"
+          aria-hidden="true"
+          style={{
+            width: canvasCssSize.w > 0 ? `${canvasCssSize.w}px` : '100%',
+            height: canvasCssSize.h > 0 ? `${canvasCssSize.h}px` : '100%',
+            opacity: upscaleActive ? 1 : 0,
+          }}
+        />
         <video
           ref={videoRef}
           className="stream-video hide-cursor"
+          style={{
+            opacity: upscaleActive ? 0.001 : 1,
+            background: upscaleActive ? 'transparent' : '#000000',
+          }}
           autoPlay
           playsInline
           muted
@@ -493,7 +736,9 @@ export const RemoteStage: React.FC<Props> = ({
         />
       </div>
 
-      {config.performanceOverlay && <PerformanceOverlay metrics={metrics} />}
+      {config.performanceOverlay && (
+        <PerformanceOverlay metrics={metrics} upscaleLabel={upscaleLabel} />
+      )}
 
       {ripples.map((r) => (
         <span key={r.id} className="touch-feedback" style={{ left: r.x, top: r.y }} />

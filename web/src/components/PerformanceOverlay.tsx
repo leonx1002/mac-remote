@@ -3,9 +3,10 @@ import { PerformanceMetrics } from '../types/protocol';
 
 interface Props {
   metrics: PerformanceMetrics;
+  upscaleLabel?: string;
 }
 
-export const PerformanceOverlay: React.FC<Props> = ({ metrics }) => {
+export const PerformanceOverlay: React.FC<Props> = ({ metrics, upscaleLabel }) => {
   const fpsClass = metrics.fps >= 55 ? 'good' : metrics.fps >= 28 ? 'warn' : 'bad';
   const latencyClass =
     metrics.estimatedLatencyMs <= 25 ? 'good' : metrics.estimatedLatencyMs <= 50 ? 'warn' : 'bad';
@@ -62,6 +63,12 @@ export const PerformanceOverlay: React.FC<Props> = ({ metrics }) => {
           {metrics.codec} {metrics.hardwareAccelerated ? 'HW' : 'SW'} • {metrics.cpuUsagePct.toFixed(0)}%
         </span>
       </div>
+      {upscaleLabel && (
+        <div className="perf-row">
+          <span className="perf-key">Upscaling</span>
+          <span className="perf-val">{upscaleLabel}</span>
+        </div>
+      )}
       <div className="perf-row">
         <span className="perf-key">Verlust / Drop</span>
         <span className="perf-val">

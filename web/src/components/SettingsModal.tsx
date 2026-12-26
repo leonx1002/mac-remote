@@ -7,7 +7,9 @@ import {
   ResolutionPreset,
   StreamConfig,
   StreamingMode,
+  UpscalingMode,
 } from '../types/protocol';
+import { detectGpuUpscaleCapabilities } from '../utils/gpuUpscaler';
 
 interface Props {
   open: boolean;
@@ -42,6 +44,7 @@ export const SettingsModal: React.FC<Props> = ({ open, onClose, config, hostInfo
   const hwH264 = hostInfo?.capabilities.hardwareH264 ?? true;
   const hevcSupported = hostInfo?.capabilities.hevcWebRtcSupported ?? false;
   const pointerLockSupported = typeof document.documentElement.requestPointerLock === 'function';
+  const gpuCaps = detectGpuUpscaleCapabilities();
 
   return (
     <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label="Streaming Einstellungen">
@@ -185,6 +188,34 @@ export const SettingsModal: React.FC<Props> = ({ open, onClose, config, hostInfo
               </option>
               <option value="hevc" disabled={!hevcSupported}>
                 HEVC / H.265 (Nicht im WebRTC-Stack)
+              </option>
+            </select>
+          </div>
+
+          <div className="setting-row">
+            <div className="setting-label">
+              <span className="setting-title">GPU-Upscaling & Schärfung</span>
+              <span className="setting-desc">
+                {gpuCaps.supported
+                  ? `${gpuCaps.hardwareAccelerated ? 'Hardware WebGL2' : 'Software WebGL2'} (${gpuCaps.renderer.slice(0, 40)})`
+                  : 'WebGL2 GPU-Shader von diesem Gerät nicht unterstützt'}
+              </span>
+            </div>
+            <select
+              className="setting-select"
+              value={gpuCaps.supported ? config.upscaling : 'off'}
+              disabled={!gpuCaps.supported}
+              onChange={(e) => onChange({ upscaling: e.target.value as UpscalingMode })}
+            >
+              <option value="auto">
+                Auto ({gpuCaps.hardwareAccelerated ? 'Aktiv bei GPU' : 'Aus auf Software-GPU'})
+              </option>
+              <option value="off">Aus (Natives Video)</option>
+              <option value="cas" disabled={!gpuCaps.supported}>
+                CAS Schärfung (Text & UI)
+              </option>
+              <option value="lanczos-cas" disabled={!gpuCaps.supported}>
+                Ultra (Bicubic + CAS)
               </option>
             </select>
           </div>
