@@ -4,6 +4,7 @@ import CoreGraphics
 import ApplicationServices
 import SystemConfiguration
 import VideoToolbox
+import WebRTC
 import Darwin
 
 struct DisplayDescriptor: Codable {
@@ -23,6 +24,7 @@ struct HostCapabilitiesPayload: Codable {
     let hardwareH264: Bool
     let hardwareHevc: Bool
     let hevcWebRtcSupported: Bool
+    let supportedWebRtcCodecs: [String]
     let displays: [DisplayDescriptor]
 }
 
@@ -228,6 +230,12 @@ final class SystemCapabilities {
         if maxHz >= 90 { fpsOptions.append(90) }
         if maxHz >= 120 { fpsOptions.append(120) }
 
+        var webRtcCodecs: [String] = ["h264", "h264-baseline"]
+        let registered = Set(RTCDefaultVideoEncoderFactory.supportedCodecs().map { $0.name.lowercased() })
+        for name in ["vp9", "av1", "vp8"] where registered.contains(name) {
+            webRtcCodecs.append(name)
+        }
+
         return HostCapabilitiesPayload(
             supportedResolutions: resolutions,
             supportedFps: fpsOptions,
@@ -236,6 +244,7 @@ final class SystemCapabilities {
             hardwareHevc: cachedHardwareHevc,
             // WebRTC M159 binary framework does not register H265 RTP payload types in SDP
             hevcWebRtcSupported: false,
+            supportedWebRtcCodecs: webRtcCodecs,
             displays: displays
         )
     }

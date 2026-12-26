@@ -94,7 +94,7 @@ export const HomeView: React.FC<Props> = ({
             <div className="info-tile">
               <div className="info-label">Passkeys & Schutz</div>
               <div className="info-value" style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                <ShieldCheck size={14} style={{ color: authStatus?.passkeyCount ? 'var(--green)' : 'var(--text-secondary)' }} />
+                <ShieldCheck size={14} style={{ color: 'var(--text)' }} />
                 <span>
                   {authStatus?.passkeyCount ? `${authStatus.passkeyCount} Apple Passkey(s)` : 'Argon2id aktiv'}
                 </span>
@@ -103,7 +103,7 @@ export const HomeView: React.FC<Props> = ({
             <div className="info-tile">
               <div className="info-label">Netzwerk & Pfad</div>
               <div className="info-value" style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                <Wifi size={14} style={{ color: 'var(--accent)' }} />
+                <Wifi size={14} style={{ color: 'var(--text)' }} />
                 <span>
                   {hostInfo?.remoteAccess?.funnelActive ? 'Tailscale Funnel + P2P' : 'WebRTC P2P / TURN'}
                 </span>
@@ -112,7 +112,7 @@ export const HomeView: React.FC<Props> = ({
             <div className="info-tile">
               <div className="info-label">Hardware-Pipeline</div>
               <div className="info-value" style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                <Cpu size={14} style={{ color: 'var(--green)' }} />
+                <Cpu size={14} style={{ color: 'var(--text)' }} />
                 <span>
                   {hostInfo?.capabilities.hardwareH264 ? 'VideoToolbox Low-Lat' : 'SW'} •{' '}
                   {hostInfo?.capabilities.maxRefreshRateHz ?? 60} Hz
@@ -135,7 +135,7 @@ export const HomeView: React.FC<Props> = ({
                   <Laptop size={16} />
                   <span>Remote Work</span>
                 </div>
-                <span className="profile-card-sub">Bis 1440p • Scharfer Text</span>
+                <span className="profile-card-sub">1080p • 60 FPS Fokus</span>
               </button>
               <button
                 type="button"
@@ -146,7 +146,7 @@ export const HomeView: React.FC<Props> = ({
                   <Gamepad2 size={16} />
                   <span>Gaming</span>
                 </div>
-                <span className="profile-card-sub">Ultra-Low Latency • 60+ FPS</span>
+                <span className="profile-card-sub">1080p • Ultra-Low Latency</span>
               </button>
               <button
                 type="button"
@@ -157,7 +157,7 @@ export const HomeView: React.FC<Props> = ({
                   <Sparkles size={16} />
                   <span>High Quality</span>
                 </div>
-                <span className="profile-card-sub">1440p+ • Max. Bildqualität</span>
+                <span className="profile-card-sub">1440p • Max. Detail</span>
               </button>
             </div>
           </div>

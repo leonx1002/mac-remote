@@ -97,9 +97,6 @@ export const RemoteStage: React.FC<Props> = ({
     lastTapPos: { x: 0, y: 0 },
   });
 
-  const pendingMoveRef = useRef<{ xNorm: number; yNorm: number; mask: number } | null>(null);
-  const moveRafRef = useRef<number | null>(null);
-
   useEffect(() => {
     const video = videoRef.current;
     if (!video || !stream) return;
@@ -257,23 +254,6 @@ export const RemoteStage: React.FC<Props> = ({
     };
   }, [config.mapCtrlToCmd, config.unicodeTextMode, sendControlMessage]);
 
-  // Desktop Mouse Handlers
-  const scheduleAbsMove = useCallback(
-    (xNorm: number, yNorm: number, mask: number) => {
-      pendingMoveRef.current = { xNorm, yNorm, mask };
-      if (moveRafRef.current !== null) return;
-      moveRafRef.current = window.requestAnimationFrame(() => {
-        moveRafRef.current = null;
-        const p = pendingMoveRef.current;
-        if (p) {
-          pendingMoveRef.current = null;
-          sendBinaryInput(encodeMouseMoveAbs(p.xNorm, p.yNorm, p.mask));
-        }
-      });
-    },
-    [sendBinaryInput]
-  );
-
   const handlePointerMove = (e: React.PointerEvent<HTMLVideoElement>) => {
     if (e.pointerType === 'touch') return;
     if (isIPadClient && !ipadHintShownRef.current) {
@@ -285,12 +265,8 @@ export const RemoteStage: React.FC<Props> = ({
       return;
     }
     const { xNorm, yNorm } = normalizeClientCoords(e.clientX, e.clientY);
-    if (config.profile === 'gaming' || config.streamingMode === 'low-latency') {
-      // Direct immediate send for ultra-low input latency without waiting for next rAF tick
-      sendBinaryInput(encodeMouseMoveAbs(xNorm, yNorm, e.buttons));
-    } else {
-      scheduleAbsMove(xNorm, yNorm, e.buttons);
-    }
+    // Always transmit pointer moves immediately on the unreliable UDP/SCTP channel without rAF delay
+    sendBinaryInput(encodeMouseMoveAbs(xNorm, yNorm, e.buttons));
   };
 
   const handlePointerDown = (e: React.PointerEvent<HTMLVideoElement>) => {

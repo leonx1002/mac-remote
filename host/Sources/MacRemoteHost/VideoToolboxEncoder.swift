@@ -9,25 +9,27 @@ final class EncoderTelemetry {
     private var emaEncodeMs: Double = 0
     private var encodedTimestampsNs: [Int64] = []
     private var lastHardwareUsed: Bool = true
+    private var lastCodecName: String = "H.264"
 
-    func record(encodeMs: Double, hardwareUsed: Bool) {
+    func record(encodeMs: Double, hardwareUsed: Bool, codecName: String = "H.264") {
         let now = Int64(DispatchTime.now().uptimeNanoseconds)
         lock.lock()
         emaEncodeMs = emaEncodeMs == 0 ? encodeMs : (emaEncodeMs * 0.85 + encodeMs * 0.15)
         lastHardwareUsed = hardwareUsed
+        lastCodecName = codecName
         encodedTimestampsNs.append(now)
         let cutoff = now - 1_000_000_000
         encodedTimestampsNs.removeAll { $0 < cutoff }
         lock.unlock()
     }
 
-    func snapshot() -> (encodeTimeMs: Double, encodedFps: Double, hardwareAccelerated: Bool) {
+    func snapshot() -> (encodeTimeMs: Double, encodedFps: Double, hardwareAccelerated: Bool, codecName: String) {
         let now = Int64(DispatchTime.now().uptimeNanoseconds)
         lock.lock()
         defer { lock.unlock() }
         let cutoff = now - 1_000_000_000
         encodedTimestampsNs.removeAll { $0 < cutoff }
-        return ((emaEncodeMs * 10).rounded() / 10, Double(encodedTimestampsNs.count), lastHardwareUsed)
+        return ((emaEncodeMs * 10).rounded() / 10, Double(encodedTimestampsNs.count), lastHardwareUsed, lastCodecName)
     }
 }
 
@@ -59,7 +61,10 @@ final class VideoToolboxEncoderFactory: NSObject, RTCVideoEncoderFactory {
             activeLock.withLock { activeEncoder = enc }
             return enc
         }
-        return RTCDefaultVideoEncoderFactory().createEncoder(info)
+        guard let fallback = RTCDefaultVideoEncoderFactory().createEncoder(info) else {
+            return nil
+        }
+        return InstrumentedFallbackEncoder(inner: fallback, codecName: info.name, telemetry: telemetry)
     }
 
     func supportedCodecs() -> [RTCVideoCodecInfo] {
@@ -69,6 +74,66 @@ final class VideoToolboxEncoderFactory: NSObject, RTCVideoEncoderFactory {
         }
         return list
     }
+}
+
+/// Wraps non-H.264 WebRTC encoders (VP9, AV1, VP8) with telemetry and disables camera QP scaling
+private final class InstrumentedFallbackEncoder: NSObject, RTCVideoEncoder {
+    private let inner: any RTCVideoEncoder
+    private let codecName: String
+    private let telemetry: EncoderTelemetry
+    private let timingLock = NSLock()
+    private var startTimeByRtpTs: [UInt32: UInt64] = [:]
+
+    init(inner: any RTCVideoEncoder, codecName: String, telemetry: EncoderTelemetry) {
+        self.inner = inner
+        self.codecName = codecName
+        self.telemetry = telemetry
+        super.init()
+    }
+
+    func setCallback(_ callback: RTCVideoEncoderCallback?) {
+        inner.setCallback { [weak self] img, info in
+            if let self {
+                let endNs = DispatchTime.now().uptimeNanoseconds
+                let startNs = self.timingLock.withLock { self.startTimeByRtpTs.removeValue(forKey: img.timeStamp) }
+                if let startNs {
+                    let ms = Double(endNs &- startNs) / 1_000_000.0
+                    self.telemetry.record(encodeMs: ms, hardwareUsed: false, codecName: self.codecName)
+                }
+            }
+            return callback?(img, info) ?? false
+        }
+    }
+
+    func startEncode(with settings: RTCVideoEncoderSettings, numberOfCores: Int32) -> Int {
+        timingLock.withLock { startTimeByRtpTs.removeAll() }
+        return inner.startEncode(with: settings, numberOfCores: numberOfCores)
+    }
+
+    func release() -> Int {
+        timingLock.withLock { startTimeByRtpTs.removeAll() }
+        return inner.release()
+    }
+
+    func encode(_ frame: RTCVideoFrame, codecSpecificInfo info: (any RTCCodecSpecificInfo)?, frameTypes: [NSNumber]) -> Int {
+        let rtpTs = UInt32(bitPattern: frame.timeStamp)
+        let nowNs = DispatchTime.now().uptimeNanoseconds
+        timingLock.withLock {
+            if startTimeByRtpTs.count > 64 { startTimeByRtpTs.removeAll() }
+            startTimeByRtpTs[rtpTs] = nowNs
+        }
+        return inner.encode(frame, codecSpecificInfo: info, frameTypes: frameTypes)
+    }
+
+    func setBitrate(_ bitrateKbit: UInt32, framerate: UInt32) -> Int32 {
+        inner.setBitrate(bitrateKbit, framerate: framerate)
+    }
+
+    func implementationName() -> String { inner.implementationName() }
+    func scalingSettings() -> RTCVideoEncoderQpThresholds? { nil }
+    var resolutionAlignment: Int { inner.resolutionAlignment }
+    var applyAlignmentToAllSimulcastLayers: Bool { inner.applyAlignmentToAllSimulcastLayers }
+    var supportsNativeHandle: Bool { inner.supportsNativeHandle }
 }
 
 /// Direct Apple VideoToolbox H.264 encoder tuned for remote desktop streaming:
@@ -120,7 +185,7 @@ private final class VideoToolboxH264Encoder: NSObject, RTCVideoEncoder {
         let old: VTCompressionSession? = lock.withLock {
             width = max(2, Int32(settings.width))
             height = max(2, Int32(settings.height))
-            targetBitrateBps = max(3_000_000, settings.startBitrate * 1000)
+            targetBitrateBps = max(6_000_000, settings.startBitrate * 1000)
             targetFps = max(30, min(120, settings.maxFramerate))
             codecMode = settings.mode
             pendingForceKeyframe = true
@@ -257,15 +322,14 @@ private final class VideoToolboxH264Encoder: NSObject, RTCVideoEncoder {
             let ptr = srcRef.assumingMemoryBound(to: UInt64.self)
             let startNs = ptr[0]
             let rtpTs = UInt32(ptr[1])
-            let wasForcedKey = ptr[2] == 1
             let rotRaw = Int(ptr[3])
             ptr.deallocate()
             guard let refcon else { return }
             let enc = Unmanaged<VideoToolboxH264Encoder>.fromOpaque(refcon).takeUnretainedValue()
             guard status == noErr, let sb else {
-                print("[VT] outputCallback error status=\(status) infoFlags=\(infoFlags.rawValue) hasSb=\(sb != nil)")
-                if wasForcedKey {
-                    enc.requestNextKeyframe()
+                // Only log real errors (non-drop failures); avoid keyframe retry storms when VBV drops an oversized frame
+                if status != noErr {
+                    print("[VT] outputCallback error status=\(status) infoFlags=\(infoFlags.rawValue)")
                 }
                 return
             }
@@ -316,6 +380,7 @@ private final class VideoToolboxH264Encoder: NSObject, RTCVideoEncoder {
         print("[VT] createSession OK hw=\(hwUsed) w=\(w) h=\(h) bps=\(bps) fps=\(fps) lowLat=\(lowLatencyMode)")
 
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue)
+        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_MaximizePowerEfficiency, value: kCFBooleanFalse)
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse)
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_MaxFrameDelayCount, value: 0 as CFNumber)
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_AllowTemporalCompression, value: kCFBooleanTrue)
@@ -352,13 +417,13 @@ private final class VideoToolboxH264Encoder: NSObject, RTCVideoEncoder {
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_AverageBitRate, value: NSNumber(value: bps))
         let isLowLatRC = lowLatRC ?? lowLatencyRateControlActive
         if !isLowLatRC {
-            // Only apply DataRateLimits when not using Apple's built-in low-latency frame rate control
-            let byteLimitPerSec = Int(max(500_000, bps / 4))
+            // Sunshine-style short-window burst cap (~1.45x target) to avoid Wi-Fi UDP queue bloat on keyframes
+            let byteLimitPerSec = Int(max(650_000, Double(bps) * 1.45 / 8.0))
             VTSessionSetProperty(s, key: kVTCompressionPropertyKey_DataRateLimits, value: [byteLimitPerSec, 1] as CFArray)
         }
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: NSNumber(value: fps))
-        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: NSNumber(value: fps * 4))
-        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, value: NSNumber(value: 4.0))
+        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: NSNumber(value: fps * 5))
+        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, value: NSNumber(value: 5.0))
     }
 
     private func extractOrConvertPixelBuffer(from buffer: any RTCVideoFrameBuffer) -> CVPixelBuffer? {

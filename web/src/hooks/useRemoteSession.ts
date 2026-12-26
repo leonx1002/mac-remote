@@ -186,6 +186,8 @@ export function useRemoteSession() {
     bytes: number;
     framesDecoded: number;
     totalDecodeTime: number;
+    jitterDelaySec: number;
+    jitterEmitted: number;
     packetsLost: number;
     packetsReceived: number;
   } | null>(null);
@@ -826,6 +828,7 @@ export function useRemoteSession() {
         const prev = prevStatsSampleRef.current;
         let bitrateKbps = 0;
         let decodeTimeMs = 0;
+        let jbMs = 0;
         let lossPct = 0;
 
         if (prev) {
@@ -834,6 +837,11 @@ export function useRemoteSession() {
           const dFrames = Math.max(0, framesDecoded - prev.framesDecoded);
           if (dFrames > 0) {
             decodeTimeMs = Math.round(((totalDecodeTime - prev.totalDecodeTime) / dFrames) * 10000) / 10;
+          }
+          const dJEmitted = Math.max(0, jitterEmitted - prev.jitterEmitted);
+          if (dJEmitted > 0) {
+            const dJDelay = Math.max(0, jitterDelaySec - prev.jitterDelaySec);
+            jbMs = Math.round((dJDelay / dJEmitted) * 1000 * 10) / 10;
           }
           const dLost = Math.max(0, packetsLost - prev.packetsLost);
           const dRecv = Math.max(0, packetsReceived - prev.packetsReceived);
@@ -846,6 +854,8 @@ export function useRemoteSession() {
           bytes: bytesReceived,
           framesDecoded,
           totalDecodeTime,
+          jitterDelaySec,
+          jitterEmitted,
           packetsLost,
           packetsReceived,
         };
@@ -853,7 +863,6 @@ export function useRemoteSession() {
         const hostStats = hostStatsRef.current;
         const rttMs = pingRttRef.current ?? Math.round(rttSec * 1000 * 10) / 10;
         const jitterMs = Math.round(jitterSec * 1000 * 10) / 10;
-        const jbMs = jitterEmitted > 0 ? Math.round((jitterDelaySec / jitterEmitted) * 1000 * 10) / 10 : 0;
         const encodeTimeMs = hostStats?.encodeTimeMs ?? 0;
         const estimatedLatencyMs =
           Math.round((rttMs / 2 + encodeTimeMs + decodeTimeMs + Math.max(jbMs, jitterMs)) * 10) / 10;

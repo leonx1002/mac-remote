@@ -134,7 +134,12 @@ final class HttpWebSocketServer {
         webRTCManager.disconnectAll(reason: reason)
     }
 
-    func buildPublicInfo(headers: [String: String] = [:], remoteIP: String = "127.0.0.1", isTLS: Bool = false) -> HostPublicInfoPayload {
+    func buildPublicInfo(
+        headers: [String: String] = [:],
+        remoteIP: String = "127.0.0.1",
+        isTLS: Bool = false,
+        includeSensitiveIceCredentials: Bool = false
+    ) -> HostPublicInfoPayload {
         let ips = SystemCapabilities.activeLANIPv4Addresses()
         let primaryIP = ips.first ?? "127.0.0.1"
         let bonjour = SystemCapabilities.localBonjourHostname()
@@ -143,6 +148,12 @@ final class HttpWebSocketServer {
         let tlsAvailable = (httpsListener != nil)
         let remoteAccess = TunnelDetector.detect(httpPort: httpPort, httpsPort: httpsPort)
         let allowLocalPin = Self.isDirectPrivateRequest(headers: headers, remoteIP: remoteIP)
+        let iceServers: [IceServerConfig] = configStore.config.iceServers.map { s in
+            if includeSensitiveIceCredentials {
+                return s
+            }
+            return IceServerConfig(urls: s.urls, username: nil, credential: nil)
+        }
 
         return HostPublicInfoPayload(
             hostName: SystemCapabilities.hostName(),
@@ -164,7 +175,7 @@ final class HttpWebSocketServer {
                 mdns: tlsAvailable ? "https://\(bonjour):\(httpsPort)" : "http://\(bonjour):\(httpPort)"
             ),
             remoteAccess: remoteAccess,
-            iceServers: configStore.config.iceServers
+            iceServers: iceServers
         )
     }
 
@@ -199,12 +210,17 @@ final class HttpWebSocketServer {
     ) -> (status: Int, contentType: String, extraHeaders: [(String, String)], body: Data) {
         let cleanPath = path.split(separator: "?").first.map(String.init) ?? "/"
         let cookies = Self.parseCookies(headers["cookie"])
-        let secureCookie = isTLS || headers["x-forwarded-proto"]?.lowercased() == "https" || headers["x-forwarded-host"] != nil
+        let trustedProxy = Self.isLoopbackIP(remoteIP)
+        let secureCookie = isTLS || (trustedProxy && (headers["x-forwarded-proto"]?.lowercased() == "https" || headers["x-forwarded-host"] != nil))
         let effectiveIP = Self.effectiveClientIP(headers: headers, remoteIP: remoteIP)
-        let originCtx = WebAuthnService.resolveOriginContext(headers: headers, isTLS: isTLS)
+        let originCtx = WebAuthnService.resolveOriginContext(headers: headers, isTLS: isTLS, isTrustedProxy: trustedProxy)
 
         if method == "OPTIONS" {
             return (204, "text/plain", [], Data())
+        }
+
+        if method == "POST" && !Self.isSameOriginRequest(headers: headers, isTLS: isTLS, remoteIP: remoteIP) {
+            return jsonResponse(403, ["error": "Cross-Origin-Anfrage abgelehnt."])
         }
 
         if method == "GET" && cleanPath == "/api/health" {
@@ -212,19 +228,21 @@ final class HttpWebSocketServer {
         }
 
         if method == "GET" && cleanPath == "/api/info" {
-            let info = buildPublicInfo(headers: headers, remoteIP: remoteIP, isTLS: isTLS)
+            let sid = cookies["macremote_sid"] ?? ""
+            let isAuthed = authManager.validateWebSession(sid) != nil
+            let info = buildPublicInfo(headers: headers, remoteIP: remoteIP, isTLS: isTLS, includeSensitiveIceCredentials: isAuthed)
             let data = (try? JSONEncoder().encode(info)) ?? Data("{}".utf8)
             return (200, "application/json; charset=utf-8", [("Cache-Control", "no-store")], data)
         }
 
-        // Auth status (safe public metadata, never leaks credentials)
+        // Auth status (safe metadata; never disclose configured username before authentication)
         if method == "GET" && cleanPath == "/api/auth/status" {
             let sid = cookies["macremote_sid"] ?? ""
             let session = authManager.validateWebSession(sid)
             let preAuth = cookies["macremote_preauth"] != nil
             var payload: [String: Any] = [
                 "configured": authManager.isAccountConfigured,
-                "username": authManager.configuredUsername ?? "",
+                "username": session?.username ?? "",
                 "authenticated": session != nil,
                 "preAuthActive": preAuth,
                 "passkeyCount": authManager.enrolledPasskeyCount,
@@ -312,7 +330,7 @@ final class HttpWebSocketServer {
         // Step 2: WebAuthn Passkey Authentication (Options)
         if method == "POST" && cleanPath == "/api/auth/webauthn/login/options" {
             guard let pre = cookies["macremote_preauth"],
-                  let options = authManager.beginPasskeyLogin(preAuthToken: pre, ctx: originCtx) else {
+                  let options = authManager.beginPasskeyLogin(preAuthToken: pre, clientIP: effectiveIP, ctx: originCtx) else {
                 return jsonResponse(401, ["error": "Passwort-Vorprüfung fehlt oder abgelaufen."])
             }
             return jsonResponse(200, options, extraHeaders: [("Cache-Control", "no-store")])
@@ -332,6 +350,7 @@ final class HttpWebSocketServer {
 
             switch authManager.finishPasskeyLogin(
                 preAuthToken: pre,
+                clientIP: effectiveIP,
                 credentialIdB64U: credId,
                 clientDataJSONB64U: clientData,
                 authenticatorDataB64U: authData,
@@ -496,19 +515,25 @@ final class HttpWebSocketServer {
             return (404, "text/plain; charset=utf-8", [], Data("CA certificate not generated".utf8))
         }
 
-        // Static web client files
+        // Static web client files (strict path containment check after percent-decoding & symlink resolution)
         if method == "GET", let dist = webDistURL {
-            var rel = cleanPath == "/" ? "index.html" : String(cleanPath.dropFirst())
-            rel = rel.replacingOccurrences(of: "..", with: "")
-            let candidate = dist.appendingPathComponent(rel)
-            var isDir: ObjCBool = false
-            if FileManager.default.fileExists(atPath: candidate.path, isDirectory: &isDir), !isDir.boolValue,
-               let data = try? Data(contentsOf: candidate) {
-                let cache = rel.hasPrefix("assets/") ? "public, max-age=31536000, immutable" : "no-cache"
-                return (200, mimeType(for: candidate.pathExtension), [("Cache-Control", cache)], data)
+            let rootPath = dist.standardizedFileURL.resolvingSymlinksInPath().path
+            let rawRel = cleanPath == "/" ? "index.html" : String(cleanPath.dropFirst())
+            let decodedRel = rawRel.removingPercentEncoding ?? rawRel
+            if !decodedRel.contains("\0") && !decodedRel.contains("..") && !decodedRel.hasPrefix("/") {
+                let candidate = dist.appendingPathComponent(decodedRel)
+                let resolvedCandidate = candidate.standardizedFileURL.resolvingSymlinksInPath().path
+                var isDir: ObjCBool = false
+                if resolvedCandidate.hasPrefix(rootPath + "/"),
+                   FileManager.default.fileExists(atPath: resolvedCandidate, isDirectory: &isDir),
+                   !isDir.boolValue,
+                   let data = try? Data(contentsOf: candidate) {
+                    let cache = decodedRel.hasPrefix("assets/") ? "public, max-age=31536000, immutable" : "no-cache"
+                    return (200, mimeType(for: candidate.pathExtension), [("Cache-Control", cache)], data)
+                }
             }
             let indexURL = dist.appendingPathComponent("index.html")
-            if !rel.contains("."), let idxData = try? Data(contentsOf: indexURL) {
+            if !decodedRel.contains("."), !decodedRel.contains(".."), let idxData = try? Data(contentsOf: indexURL) {
                 return (200, "text/html; charset=utf-8", [("Cache-Control", "no-cache")], idxData)
             }
         }
@@ -552,14 +577,45 @@ final class HttpWebSocketServer {
     }
 
     static func effectiveClientIP(headers: [String: String], remoteIP: String) -> String {
-        if let fwd = headers["x-forwarded-for"]?.split(separator: ",").first {
-            return String(fwd).trimmingCharacters(in: .whitespaces)
+        // Only honor proxy-forwarded client IPs from trusted local reverse proxies (e.g. Tailscale Serve/Funnel)
+        if isLoopbackIP(remoteIP),
+           let fwd = headers["x-forwarded-for"]?.split(separator: ",").first {
+            let trimmed = String(fwd).trimmingCharacters(in: .whitespaces)
+            if !trimmed.isEmpty { return trimmed }
         }
         return remoteIP
     }
 
+    static func isSameOriginRequest(headers: [String: String], isTLS: Bool, remoteIP: String) -> Bool {
+        if let fetchSite = headers["sec-fetch-site"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+           fetchSite == "cross-site" {
+            return false
+        }
+        if let origin = headers["origin"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !origin.isEmpty, origin != "null" {
+            let trustedProxy = isLoopbackIP(remoteIP)
+            let expected = WebAuthnService.resolveOriginContext(headers: headers, isTLS: isTLS, isTrustedProxy: trustedProxy)
+            guard let originURL = URL(string: origin),
+                  let originScheme = originURL.scheme?.lowercased(),
+                  let originHost = originURL.host?.lowercased(),
+                  let expectedURL = URL(string: expected.origin),
+                  let expectedScheme = expectedURL.scheme?.lowercased(),
+                  let expectedHost = expectedURL.host?.lowercased() else {
+                return false
+            }
+            if originScheme != expectedScheme || originHost != expectedHost {
+                return false
+            }
+            if let op = originURL.port, let ep = expectedURL.port, op != ep {
+                return false
+            }
+        }
+        return true
+    }
+
     static func isLoopbackIP(_ ip: String) -> Bool {
-        ip == "127.0.0.1" || ip == "::1" || ip.hasPrefix("127.") || ip == "::ffff:127.0.0.1"
+        let bare = ip.split(separator: "%").first.map(String.init) ?? ip
+        return bare == "127.0.0.1" || bare == "::1" || bare.hasPrefix("127.") || bare == "::ffff:127.0.0.1"
     }
 
     static func isDirectPrivateRequest(headers: [String: String], remoteIP: String) -> Bool {
@@ -679,7 +735,16 @@ private final class WebSocketClientConnection {
     }
 
     private func tryParseHTTP() {
-        guard let headerEndRange = buffer.range(of: Data("\r\n\r\n".utf8)) else { return }
+        guard let headerEndRange = buffer.range(of: Data("\r\n\r\n".utf8)) else {
+            if buffer.count > 32_768 {
+                cleanup()
+            }
+            return
+        }
+        guard headerEndRange.lowerBound <= 32_768 else {
+            cleanup()
+            return
+        }
         let headerData = buffer[..<headerEndRange.lowerBound]
         guard let headerStr = String(data: headerData, encoding: .utf8) else {
             cleanup()
@@ -702,7 +767,19 @@ private final class WebSocketClientConnection {
             }
         }
 
-        let contentLength = Int(headers["content-length"] ?? "0") ?? 0
+        let rawContentLength = Int(headers["content-length"] ?? "0") ?? -1
+        let maxBodyBytes = 1_048_576
+        if rawContentLength < 0 || rawContentLength > maxBodyBytes {
+            let errBody = Data("{\"error\":\"Payload Too Large\"}".utf8)
+            let errResp = "HTTP/1.1 413 Payload Too Large\r\nContent-Type: application/json\r\nContent-Length: \(errBody.count)\r\nConnection: close\r\nX-Content-Type-Options: nosniff\r\n\r\n"
+            var out = Data(errResp.utf8)
+            out.append(errBody)
+            connection.send(content: out, completion: .contentProcessed { [weak self] _ in
+                self?.cleanup()
+            })
+            return
+        }
+        let contentLength = rawContentLength
         let bodyStart = headerEndRange.upperBound
         if buffer.count < bodyStart + contentLength {
             return
@@ -714,6 +791,16 @@ private final class WebSocketClientConnection {
         if headers["upgrade"]?.lowercased() == "websocket",
            let wsKey = headers["sec-websocket-key"],
            path.hasPrefix("/ws") {
+            guard HttpWebSocketServer.isSameOriginRequest(headers: headers, isTLS: isTLS, remoteIP: remoteIP) else {
+                let errBody = Data("{\"error\":\"Cross-Origin WebSocket abgelehnt.\"}".utf8)
+                let errResp = "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: \(errBody.count)\r\nConnection: close\r\nX-Content-Type-Options: nosniff\r\n\r\n"
+                var out = Data(errResp.utf8)
+                out.append(errBody)
+                connection.send(content: out, completion: .contentProcessed { [weak self] _ in
+                    self?.cleanup()
+                })
+                return
+            }
             upgradeHeaders = headers
             upgradeToWebSocket(wsKey: wsKey)
             return
@@ -733,6 +820,14 @@ private final class WebSocketClientConnection {
         headerOut += "Content-Type: \(resp.contentType)\r\n"
         headerOut += "Content-Length: \(resp.body.count)\r\n"
         headerOut += "Connection: keep-alive\r\n"
+        headerOut += "X-Content-Type-Options: nosniff\r\n"
+        headerOut += "X-Frame-Options: DENY\r\n"
+        headerOut += "Referrer-Policy: no-referrer\r\n"
+        headerOut += "Cross-Origin-Opener-Policy: same-origin\r\n"
+        headerOut += "Permissions-Policy: camera=(), microphone=(), geolocation=()\r\n"
+        if resp.contentType.hasPrefix("text/html") {
+            headerOut += "Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self' ws: wss:; img-src 'self' data: blob:; media-src 'self' blob:; manifest-src 'self'; worker-src 'self'; frame-ancestors 'none'\r\n"
+        }
         for (k, v) in resp.extraHeaders {
             headerOut += "\(k): \(v)\r\n"
         }
@@ -976,7 +1071,7 @@ private final class WebSocketClientConnection {
 
     private func completeAuth(token: String) {
         isAuthenticated = true
-        guard let info = server?.buildPublicInfo(headers: upgradeHeaders, remoteIP: remoteIP, isTLS: isTLS),
+        guard let info = server?.buildPublicInfo(headers: upgradeHeaders, remoteIP: remoteIP, isTLS: isTLS, includeSensitiveIceCredentials: true),
               let infoData = try? JSONEncoder().encode(info),
               let infoObj = try? JSONSerialization.jsonObject(with: infoData) else { return }
         sendJSON([

@@ -57,11 +57,11 @@ final class WebAuthnService {
     private let lock = NSLock()
     private var challenges: [String: PendingChallenge] = [:]
 
-    static func resolveOriginContext(headers: [String: String], isTLS: Bool) -> WebAuthnOriginContext {
-        let forwardedHost = headers["x-forwarded-host"]?.split(separator: ",").first.map { String($0).trimmingCharacters(in: .whitespaces) }
+    static func resolveOriginContext(headers: [String: String], isTLS: Bool, isTrustedProxy: Bool = false) -> WebAuthnOriginContext {
+        let forwardedHost = isTrustedProxy ? headers["x-forwarded-host"]?.split(separator: ",").first.map { String($0).trimmingCharacters(in: .whitespaces) } : nil
         let rawHost = (forwardedHost?.isEmpty == false ? forwardedHost : nil) ?? headers["host"] ?? "localhost"
-        let protoHeader = headers["x-forwarded-proto"]?.split(separator: ",").first.map { String($0).trimmingCharacters(in: .whitespaces).lowercased() }
-        let scheme = (protoHeader == "https" || isTLS || forwardedHost != nil) ? "https" : "http"
+        let protoHeader = isTrustedProxy ? headers["x-forwarded-proto"]?.split(separator: ",").first.map { String($0).trimmingCharacters(in: .whitespaces).lowercased() } : nil
+        let scheme = ((protoHeader == "https") || isTLS || forwardedHost != nil) ? "https" : "http"
 
         let hostNoPort: String
         if rawHost.hasPrefix("["), let close = rawHost.firstIndex(of: "]") {

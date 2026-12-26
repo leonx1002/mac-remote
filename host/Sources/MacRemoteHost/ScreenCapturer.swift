@@ -137,6 +137,7 @@ final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         if let s = state.stream {
             do {
                 try await s.updateConfiguration(makeStreamConfig(for: normalized))
+                startKeepaliveLoop()
             } catch {
                 print("[Capture] updateConfiguration failed: \(error.localizedDescription)")
             }
@@ -181,9 +182,15 @@ final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         }
     }
 
+    /// Continuously maintains target FPS frame pacing by re-emitting the latest IOSurface `CVPixelBuffer` (zero-copy)
+    /// whenever ScreenCaptureKit pauses on a static desktop, preventing WebRTC VBV resets and 2fps->60fps motion stutters.
     private func startKeepaliveLoop() {
+        let targetFps = stateLock.withLock { max(30, min(120, currentProfile.fps)) }
+        let frameIntervalNs = Int64(1_000_000_000 / targetFps)
+        let pollIntervalMs = max(4, min(16, (1000 / targetFps) / 2))
+
         let timer = DispatchSource.makeTimerSource(queue: videoQueue)
-        timer.schedule(deadline: .now() + .milliseconds(150), repeating: .milliseconds(150))
+        timer.schedule(deadline: .now() + .milliseconds(pollIntervalMs), repeating: .milliseconds(pollIntervalMs))
         let prev = stateLock.withLock { () -> DispatchSourceTimer? in
             let old = keepaliveTimer
             keepaliveTimer = timer
@@ -196,12 +203,16 @@ final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
             let rawNow = Int64(DispatchTime.now().uptimeNanoseconds)
             let result: (CVPixelBuffer?, Int64) = self.stateLock.withLock {
                 guard self.isRunning, let pb = self.lastPixelBuffer else { return (nil, 0) }
-                let sinceDeliveredMs = (rawNow &- self.lastDeliveredNs) / 1_000_000
-                let inBoost = rawNow < self.startupBoostUntilNs
-                let thresholdMs: Int64 = inBoost ? 140 : 480
-                guard sinceDeliveredMs >= thresholdMs else { return (nil, 0) }
+                let sinceDeliveredNs = rawNow &- self.lastDeliveredNs
+                // Emit a steady frame slightly before 1.05x frame interval so client sees locked >=60fps cadence
+                let thresholdNs = Int64(Double(frameIntervalNs) * 0.92)
+                guard sinceDeliveredNs >= thresholdNs else { return (nil, 0) }
                 let ts = max(rawNow, self.lastDeliveredNs &+ 1_000_000)
                 self.lastDeliveredNs = ts
+                self.frameTimestampsNs.append(ts)
+                let cutoff = ts - 1_000_000_000
+                self.frameTimestampsNs.removeAll { $0 < cutoff }
+                self.captureFps = Double(self.frameTimestampsNs.count)
                 return (pb, ts)
             }
             if let pb = result.0 {

@@ -3,7 +3,7 @@ export type FpsOption = 'auto' | 30 | 60 | 90 | 120;
 export type BitrateMode = 'auto' | 'manual';
 export type StreamingMode = 'low-latency' | 'balanced' | 'high-quality';
 export type StreamingProfile = 'remote-work' | 'gaming' | 'high-quality';
-export type CodecPreference = 'auto' | 'h264' | 'hevc';
+export type CodecPreference = 'auto' | 'h264' | 'h264-baseline' | 'vp9' | 'av1' | 'vp8' | 'hevc';
 export type DeviceType = 'ipad' | 'iphone' | 'mac' | 'windows' | 'other';
 
 export interface StreamConfig {
@@ -51,6 +51,7 @@ export interface HostCapabilities {
   hardwareH264: boolean;
   hardwareHevc: boolean;
   hevcWebRtcSupported: boolean;
+  supportedWebRtcCodecs?: string[];
   displays: DisplayInfo[];
 }
 

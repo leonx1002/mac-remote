@@ -38,6 +38,7 @@ export const SettingsModal: React.FC<Props> = ({ open, onClose, config, hostInfo
 
   const supportedRes = hostInfo?.capabilities.supportedResolutions ?? ['auto', '720p', '1080p', '1440p'];
   const supportedFps = hostInfo?.capabilities.supportedFps ?? [30, 60];
+  const supportedCodecs = hostInfo?.capabilities.supportedWebRtcCodecs ?? ['h264', 'h264-baseline', 'vp9', 'av1', 'vp8'];
   const hwH264 = hostInfo?.capabilities.hardwareH264 ?? true;
   const hevcSupported = hostInfo?.capabilities.hevcWebRtcSupported ?? false;
   const pointerLockSupported = typeof document.documentElement.requestPointerLock === 'function';
@@ -156,9 +157,9 @@ export const SettingsModal: React.FC<Props> = ({ open, onClose, config, hostInfo
 
           <div className="setting-row">
             <div className="setting-label">
-              <span className="setting-title">Videocodec</span>
+              <span className="setting-title">Videocodec (Aushandlung beim Verbinden)</span>
               <span className="setting-desc">
-                H.264 ist universell hardwarebeschleunigt; HEVC-WebRTC wird hier nicht ausgehandelt.
+                H.264 High (VideoToolbox HW) bietet schnellstes Hardware-Encoding ohne B-Frames; VP9/AV1 laufen per CPU.
               </span>
             </div>
             <select
@@ -166,10 +167,24 @@ export const SettingsModal: React.FC<Props> = ({ open, onClose, config, hostInfo
               value={config.codec}
               onChange={(e) => onChange({ codec: e.target.value as CodecPreference })}
             >
-              <option value="auto">Auto (H.264)</option>
-              <option value="h264">H.264 (VideoToolbox)</option>
+              <option value="auto">Auto (H.264 High HW)</option>
+              <option value="h264" disabled={!supportedCodecs.includes('h264')}>
+                H.264 High CABAC (VideoToolbox HW)
+              </option>
+              <option value="h264-baseline" disabled={!supportedCodecs.includes('h264-baseline')}>
+                H.264 Baseline (Max. Kompatibilität)
+              </option>
+              <option value="vp9" disabled={!supportedCodecs.includes('vp9')}>
+                VP9 {supportedCodecs.includes('vp9') ? '(Scharfer Text / SW)' : '(Nicht unterstützt)'}
+              </option>
+              <option value="av1" disabled={!supportedCodecs.includes('av1')}>
+                AV1 {supportedCodecs.includes('av1') ? '(Kompakt / SW)' : '(Nicht unterstützt)'}
+              </option>
+              <option value="vp8" disabled={!supportedCodecs.includes('vp8')}>
+                VP8 {supportedCodecs.includes('vp8') ? '(Fallback / SW)' : '(Nicht unterstützt)'}
+              </option>
               <option value="hevc" disabled={!hevcSupported}>
-                HEVC (Nicht in WebRTC verfügbar)
+                HEVC / H.265 (Nicht im WebRTC-Stack)
               </option>
             </select>
           </div>

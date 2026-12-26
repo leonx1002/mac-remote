@@ -100,6 +100,10 @@ final class CertificateManager {
             try? sanSignature.write(to: manifestURL, atomically: true, encoding: .utf8)
         }
 
+        for secretURL in [caKeyURL, leafKeyURL, p12URL] where fm.fileExists(atPath: secretURL.path) {
+            try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: secretURL.path)
+        }
+
         guard let p12Data = try? Data(contentsOf: p12URL) else { return nil }
 
         // Use an isolated ephemeral keychain so Login Keychain ACL prompts never block headless or ad-hoc signed runs

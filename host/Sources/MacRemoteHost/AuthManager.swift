@@ -92,6 +92,7 @@ final class AuthManager {
     private var webSessions: [String: WebSessionRecord] = [:]
     private var preAuths: [String: PreAuthRecord] = [:]
     private var failedAttemptsByIP: [String: (count: Int, lockedUntil: Date)] = [:]
+    private var globalFailedAttempts: (count: Int, lockedUntil: Date) = (0, .distantPast)
 
     private(set) var pairingPin: String
     var onSessionRevoked: ((_ sessionId: String) -> Void)?
@@ -160,12 +161,11 @@ final class AuthManager {
     ) -> Result<(requiresPasskey: Bool, preAuthToken: String?, session: WebSessionRecord?), AuthError> {
         let cleanUser = username.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
 
-        // Rate limit check
+        // Rate limit check (per-IP + global distributed attack defense)
         lock.lock()
-        if let rec = failedAttemptsByIP[clientIP], rec.lockedUntil > Date() {
-            let secs = Int(ceil(rec.lockedUntil.timeIntervalSinceNow))
+        if let waitSecs = activeLockoutSecondsLocked(ip: clientIP) {
             lock.unlock()
-            return .failure(.rateLimited(seconds: max(1, secs)))
+            return .failure(.rateLimited(seconds: waitSecs))
         }
         guard let db = authDB else {
             lock.unlock()
@@ -183,16 +183,14 @@ final class AuthManager {
 
         guard hashOk && userOk else {
             lock.lock()
-            let prev = failedAttemptsByIP[clientIP]?.count ?? 0
-            let next = prev + 1
-            let lockSecs = next >= 5 ? min(600, 30 * (1 << min(4, next - 5))) : 0
-            failedAttemptsByIP[clientIP] = (next, lockSecs > 0 ? Date().addingTimeInterval(TimeInterval(lockSecs)) : Date.distantPast)
+            recordFailureLocked(ip: clientIP)
             lock.unlock()
             return .failure(.invalidCredentials)
         }
 
         lock.lock()
         failedAttemptsByIP.removeValue(forKey: clientIP)
+        globalFailedAttempts = (0, .distantPast)
         if hasPasskeys {
             let token = Self.randomOpaqueToken()
             preAuths[token] = PreAuthRecord(
@@ -220,10 +218,10 @@ final class AuthManager {
     }
 
     // MARK: - Step 2: WebAuthn Passkey Login
-    func beginPasskeyLogin(preAuthToken: String, ctx: WebAuthnOriginContext) -> [String: Any]? {
+    func beginPasskeyLogin(preAuthToken: String, clientIP: String, ctx: WebAuthnOriginContext) -> [String: Any]? {
         lock.lock()
         prunePreAuthsLocked()
-        guard let pre = preAuths[preAuthToken], let db = authDB, !db.passkeys.isEmpty else {
+        guard let pre = preAuths[preAuthToken], pre.clientIP == clientIP, let db = authDB, !db.passkeys.isEmpty else {
             lock.unlock()
             return nil
         }
@@ -235,6 +233,7 @@ final class AuthManager {
 
     func finishPasskeyLogin(
         preAuthToken: String,
+        clientIP: String,
         credentialIdB64U: String,
         clientDataJSONB64U: String,
         authenticatorDataB64U: String,
@@ -243,7 +242,11 @@ final class AuthManager {
     ) -> Result<WebSessionRecord, WebAuthnError> {
         lock.lock()
         prunePreAuthsLocked()
-        guard let pre = preAuths[preAuthToken], let db = authDB else {
+        if let waitSecs = activeLockoutSecondsLocked(ip: clientIP) {
+            lock.unlock()
+            return .failure(.invalidRequest("Zu viele Fehlversuche. Bitte \(waitSecs)s warten."))
+        }
+        guard let pre = preAuths[preAuthToken], pre.clientIP == clientIP, let db = authDB else {
             lock.unlock()
             return .failure(.challengeMissingOrExpired)
         }
@@ -261,6 +264,8 @@ final class AuthManager {
             )
             let session = lock.withLock { () -> WebSessionRecord in
                 preAuths.removeValue(forKey: preAuthToken)
+                failedAttemptsByIP.removeValue(forKey: clientIP)
+                globalFailedAttempts = (0, .distantPast)
                 if let idx = authDB?.passkeys.firstIndex(where: { $0.id == verified.credentialId }) {
                     authDB?.passkeys[idx].signCount = verified.newSignCount
                     authDB?.passkeys[idx].lastUsedAt = Int64(Date().timeIntervalSince1970)
@@ -276,8 +281,10 @@ final class AuthManager {
             }
             return .success(session)
         } catch let err as WebAuthnError {
+            lock.withLock { recordFailureLocked(ip: clientIP) }
             return .failure(err)
         } catch {
+            lock.withLock { recordFailureLocked(ip: clientIP) }
             return .failure(.invalidSignature)
         }
     }
@@ -426,10 +433,9 @@ final class AuthManager {
 
     func verifyPin(_ pin: String, clientIP: String) -> Result<String, AuthError> {
         lock.lock()
-        if let record = failedAttemptsByIP[clientIP], record.lockedUntil > Date() {
-            let secs = Int(ceil(record.lockedUntil.timeIntervalSinceNow))
+        if let waitSecs = activeLockoutSecondsLocked(ip: clientIP) {
             lock.unlock()
-            return .failure(.rateLimited(seconds: max(1, secs)))
+            return .failure(.rateLimited(seconds: waitSecs))
         }
         let expected = pairingPin
         lock.unlock()
@@ -437,15 +443,15 @@ final class AuthManager {
         let trimmed = pin.trimmingCharacters(in: .whitespacesAndNewlines)
         guard constantTimeEquals(trimmed, expected) else {
             lock.lock()
-            let prev = failedAttemptsByIP[clientIP]?.count ?? 0
-            let next = prev + 1
-            let lockUntil = next >= 5 ? Date().addingTimeInterval(30) : Date.distantPast
-            failedAttemptsByIP[clientIP] = (next >= 5 ? 0 : next, lockUntil)
+            recordFailureLocked(ip: clientIP)
             lock.unlock()
             return .failure(.invalidPin)
         }
 
-        _ = lock.withLock { failedAttemptsByIP.removeValue(forKey: clientIP) }
+        lock.withLock {
+            failedAttemptsByIP.removeValue(forKey: clientIP)
+            globalFailedAttempts = (0, .distantPast)
+        }
         return .success(issueToken(deviceName: "LAN Device"))
     }
 
@@ -481,6 +487,29 @@ final class AuthManager {
     func revokeAllTokens() {
         configStore.rotateSecret()
         terminateAllWebSessions()
+    }
+
+    private func activeLockoutSecondsLocked(ip: String) -> Int? {
+        let now = Date()
+        var maxWait = 0
+        if let rec = failedAttemptsByIP[ip], rec.lockedUntil > now {
+            maxWait = max(maxWait, Int(ceil(rec.lockedUntil.timeIntervalSince(now))))
+        }
+        if globalFailedAttempts.lockedUntil > now {
+            maxWait = max(maxWait, Int(ceil(globalFailedAttempts.lockedUntil.timeIntervalSince(now))))
+        }
+        return maxWait > 0 ? maxWait : nil
+    }
+
+    private func recordFailureLocked(ip: String) {
+        let now = Date()
+        let nextIP = (failedAttemptsByIP[ip]?.count ?? 0) + 1
+        let lockSecsIP = nextIP >= 5 ? min(600, 30 * (1 << min(4, nextIP - 5))) : 0
+        failedAttemptsByIP[ip] = (nextIP, lockSecsIP > 0 ? now.addingTimeInterval(TimeInterval(lockSecsIP)) : .distantPast)
+
+        let nextGlobal = globalFailedAttempts.count + 1
+        let lockSecsGlobal = nextGlobal >= 15 ? min(600, 30 * (1 << min(4, nextGlobal - 15))) : 0
+        globalFailedAttempts = (nextGlobal, lockSecsGlobal > 0 ? now.addingTimeInterval(TimeInterval(lockSecsGlobal)) : .distantPast)
     }
 
     // MARK: - Helpers

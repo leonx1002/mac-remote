@@ -279,8 +279,8 @@ final class WebRTCManager: NSObject, ScreenCapturerDelegate {
             }
         }
 
-        // Prefer High/Main CABAC first (zero B-frames with AllowFrameReordering=false, ~30% smaller keyframes & sharper 1440p text on iPad/Mac)
-        session.createAndSendOffer(preferBaseline: false)
+        // Negotiate user's chosen codec (default: H.264 High CABAC with zero B-frames for sub-10ms HW encode)
+        session.createAndSendOffer(preferredCodec: config.codec)
         applyBitrateParametersToAllPeers()
     }
 
@@ -398,12 +398,12 @@ final class WebRTCManager: NSObject, ScreenCapturerDelegate {
         case "1440p": targetMaxHeight = 1440
         case "4k": targetMaxHeight = 2160
         default:
-            let clientH = Int(Double(caps?.maxHeight ?? 1440) * min(2.0, caps?.dpr ?? 1.0))
-            if cfg.profile == "gaming" {
-                targetMaxHeight = min(dispH, max(1080, min(1200, clientH)))
-            } else {
-                // Deliver crisp QHD / Retina height (up to 1440p) for Remote Work & High Quality
+            if cfg.profile == "high-quality" {
+                let clientH = Int(Double(caps?.maxHeight ?? 1440) * min(2.0, caps?.dpr ?? 1.0))
                 targetMaxHeight = min(dispH, max(1080, min(1440, clientH)))
+            } else {
+                // Keep encode <= ~8-9ms (<= 8192 macroblocks Level 4.0) on Intel QuickSync for locked 60+ FPS
+                targetMaxHeight = min(dispH, 1080)
             }
         }
 
@@ -436,15 +436,15 @@ final class WebRTCManager: NSObject, ScreenCapturerDelegate {
         }
         let base: Int
         switch config.resolution {
-        case "720p": base = 7_500
-        case "1080p": base = 14_000
-        case "1440p": base = 22_000
-        case "4k": base = 32_000
-        default: base = (config.profile == "gaming" ? 13_000 : 18_000)
+        case "720p": base = 5_500
+        case "1080p": base = 8_500
+        case "1440p": base = 14_500
+        case "4k": base = 24_000
+        default: base = (config.profile == "gaming" ? 8_500 : config.profile == "high-quality" ? 14_500 : 10_000)
         }
         switch config.streamingMode {
         case "low-latency": return Int(Double(base) * 0.92)
-        case "high-quality": return Int(Double(base) * 1.4)
+        case "high-quality": return Int(Double(base) * 1.35)
         default: return base
         }
     }
@@ -511,7 +511,7 @@ final class WebRTCManager: NSObject, ScreenCapturerDelegate {
                 "targetBitrateKbps": targetKbps,
                 "width": capProfile.width,
                 "height": capProfile.height,
-                "codec": "H.264",
+                "codec": encSnap.codecName,
                 "hardwareAccelerated": encSnap.hardwareAccelerated,
                 "cpuUsagePct": cpuPct,
                 "droppedCaptureFrames": capturer.droppedFrames,
@@ -697,7 +697,7 @@ private final class PeerSession: NSObject, RTCPeerConnectionDelegate, RTCDataCha
         }
     }
 
-    func createAndSendOffer(preferBaseline: Bool) {
+    func createAndSendOffer(preferredCodec: String) {
         guard let pc = peerConnection else { return }
         let constraints = RTCMediaConstraints(mandatoryConstraints: nil, optionalConstraints: nil)
         pc.offer(for: constraints) { [weak self, weak pc] sdp, error in
@@ -705,8 +705,7 @@ private final class PeerSession: NSObject, RTCPeerConnectionDelegate, RTCDataCha
                 self?.sendSignal(["type": "error", "message": "SDP Offer fehlgeschlagen: \(error?.localizedDescription ?? "unbekannt")"])
                 return
             }
-            // Prioritize H.264 in m=video if available
-            let tunedSdp = Self.preferH264InSdp(sdp.sdp, preferBaseline: preferBaseline)
+            let tunedSdp = Self.preferCodecInSdp(sdp.sdp, preferredCodec: preferredCodec)
             let localDesc = RTCSessionDescription(type: .offer, sdp: tunedSdp)
             pc.setLocalDescription(localDesc) { [weak self] setErr in
                 if let setErr {
@@ -813,17 +812,29 @@ private final class PeerSession: NSObject, RTCPeerConnectionDelegate, RTCDataCha
         peerConnection = nil
     }
 
-    private static func preferH264InSdp(_ sdp: String, preferBaseline: Bool) -> String {
+    private static func preferCodecInSdp(_ sdp: String, preferredCodec: String) -> String {
         var lines = sdp.components(separatedBy: "\r\n")
         var h264Pts: [String] = []
         var baselinePts: [String] = []
         var highMainPts: [String] = []
+        var vp9Pts: [String] = []
+        var av1Pts: [String] = []
+        var vp8Pts: [String] = []
         var rtxMap: [String: String] = [:]
 
         for line in lines {
-            if line.hasPrefix("a=rtpmap:"), line.contains("H264/90000") {
+            if line.hasPrefix("a=rtpmap:") {
                 let pt = line.dropFirst("a=rtpmap:".count).split(separator: " ").first.map(String.init)
-                if let pt { h264Pts.append(pt) }
+                guard let pt else { continue }
+                if line.contains("H264/90000") {
+                    h264Pts.append(pt)
+                } else if line.contains("VP9/90000") {
+                    vp9Pts.append(pt)
+                } else if line.contains("AV1/90000") {
+                    av1Pts.append(pt)
+                } else if line.contains("VP8/90000") {
+                    vp8Pts.append(pt)
+                }
             } else if line.hasPrefix("a=fmtp:"), line.contains("apt=") {
                 let parts = line.dropFirst("a=fmtp:".count).split(separator: " ")
                 if let rtxPt = parts.first,
@@ -833,7 +844,6 @@ private final class PeerSession: NSObject, RTCPeerConnectionDelegate, RTCDataCha
                 }
             }
         }
-        guard !h264Pts.isEmpty else { return sdp }
 
         for line in lines where line.hasPrefix("a=fmtp:") {
             let pt = String(line.dropFirst("a=fmtp:".count).split(separator: " ").first ?? "")
@@ -844,14 +854,29 @@ private final class PeerSession: NSObject, RTCPeerConnectionDelegate, RTCDataCha
                 highMainPts.append(pt)
             }
         }
-        let orderedH264 = preferBaseline ? (baselinePts + highMainPts) : (highMainPts + baselinePts)
-        let finalH264Order = orderedH264.isEmpty ? h264Pts : orderedH264
 
+        let orderedH264High = highMainPts + baselinePts
+        let orderedH264Base = baselinePts + highMainPts
+        let allVideoCodecs: [String]
+        switch preferredCodec.lowercased() {
+        case "vp9":
+            allVideoCodecs = vp9Pts + orderedH264High + av1Pts + vp8Pts
+        case "av1":
+            allVideoCodecs = av1Pts + vp9Pts + orderedH264High + vp8Pts
+        case "vp8":
+            allVideoCodecs = vp8Pts + orderedH264High + vp9Pts + av1Pts
+        case "h264-baseline":
+            allVideoCodecs = orderedH264Base + vp9Pts + vp8Pts + av1Pts
+        default: // "auto", "h264"
+            allVideoCodecs = orderedH264High + vp9Pts + av1Pts + vp8Pts
+        }
+
+        let allKnownVideo = Set(h264Pts + vp9Pts + av1Pts + vp8Pts)
         for i in lines.indices {
             if lines[i].hasPrefix("a=fmtp:") {
                 let pt = String(lines[i].dropFirst("a=fmtp:".count).split(separator: " ").first ?? "")
-                if h264Pts.contains(pt) && !lines[i].contains("x-google-start-bitrate") {
-                    lines[i] += ";x-google-min-bitrate=2000;x-google-start-bitrate=8000;x-google-max-bitrate=40000"
+                if allKnownVideo.contains(pt) && !lines[i].contains("x-google-start-bitrate") {
+                    lines[i] += ";x-google-min-bitrate=1200;x-google-start-bitrate=7500;x-google-max-bitrate=30000"
                 }
             } else if lines[i].hasPrefix("m=video ") {
                 let comps = lines[i].split(separator: " ").map(String.init)
@@ -859,9 +884,9 @@ private final class PeerSession: NSObject, RTCPeerConnectionDelegate, RTCDataCha
                 let header = comps[0...2]
                 let allPts = Array(comps[3...])
                 var prioritized: [String] = []
-                for pt in finalH264Order where allPts.contains(pt) {
+                for pt in allVideoCodecs where allPts.contains(pt) && !prioritized.contains(pt) {
                     prioritized.append(pt)
-                    if let rtx = rtxMap[pt], allPts.contains(rtx) {
+                    if let rtx = rtxMap[pt], allPts.contains(rtx), !prioritized.contains(rtx) {
                         prioritized.append(rtx)
                     }
                 }
