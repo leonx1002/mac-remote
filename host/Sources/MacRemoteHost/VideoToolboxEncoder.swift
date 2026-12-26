@@ -89,6 +89,7 @@ private final class VideoToolboxH264Encoder: NSObject, RTCVideoEncoder {
     private var height: Int32 = 0
     private var targetBitrateBps: UInt32 = 16_000_000
     private var targetFps: UInt32 = 60
+    private var codecMode: RTCVideoCodecMode = .realtimeVideo
     private var actualHardwareUsed: Bool = true
     private var lowLatencyRateControlActive: Bool = false
     private var pendingForceKeyframe: Bool = true
@@ -119,8 +120,10 @@ private final class VideoToolboxH264Encoder: NSObject, RTCVideoEncoder {
         let old: VTCompressionSession? = lock.withLock {
             width = max(2, Int32(settings.width))
             height = max(2, Int32(settings.height))
-            targetBitrateBps = max(1_500_000, settings.startBitrate * 1000)
-            targetFps = max(15, min(120, settings.maxFramerate))
+            targetBitrateBps = max(3_000_000, settings.startBitrate * 1000)
+            targetFps = max(30, min(120, settings.maxFramerate))
+            codecMode = settings.mode
+            pendingForceKeyframe = true
             pixelBufferPool = nil
             let prev = session
             session = nil
@@ -146,6 +149,33 @@ private final class VideoToolboxH264Encoder: NSObject, RTCVideoEncoder {
     }
 
     func encode(_ frame: RTCVideoFrame, codecSpecificInfo info: (any RTCCodecSpecificInfo)?, frameTypes: [NSNumber]) -> Int {
+        let frameW = max(2, Int32(frame.width))
+        let frameH = max(2, Int32(frame.height))
+        let needRecreate = lock.withLock { () -> Bool in
+            if session == nil || frameW != width || frameH != height {
+                width = frameW
+                height = frameH
+                pixelBufferPool = nil
+                pendingForceKeyframe = true
+                return true
+            }
+            return false
+        }
+        if needRecreate {
+            let old = lock.withLock { () -> VTCompressionSession? in
+                let s = session
+                session = nil
+                return s
+            }
+            if let old {
+                VTCompressionSessionInvalidate(old)
+            }
+            let rc = createSession()
+            if rc != 0 {
+                return rc
+            }
+        }
+
         let active: VTCompressionSession? = lock.withLock { session }
         guard let active else {
             print("[VT] encode skipped: no active session")
@@ -157,10 +187,6 @@ private final class VideoToolboxH264Encoder: NSObject, RTCVideoEncoder {
             return -1
         }
 
-        let startPtr = UnsafeMutablePointer<UInt64>.allocate(capacity: 2)
-        startPtr[0] = DispatchTime.now().uptimeNanoseconds
-        startPtr[1] = UInt64(UInt32(bitPattern: frame.timeStamp))
-
         let forceRequested: Bool = lock.withLock {
             let f = pendingForceKeyframe
             pendingForceKeyframe = false
@@ -169,6 +195,12 @@ private final class VideoToolboxH264Encoder: NSObject, RTCVideoEncoder {
         let forceKey = forceRequested || frameTypes.contains { $0.uintValue == RTCFrameType.videoFrameKey.rawValue }
         let props: CFDictionary? = forceKey ? ([kVTEncodeFrameOptionKey_ForceKeyFrame: true] as CFDictionary) : nil
         let pts = CMTime(value: frame.timeStampNs, timescale: 1_000_000_000)
+
+        let startPtr = UnsafeMutablePointer<UInt64>.allocate(capacity: 4)
+        startPtr[0] = DispatchTime.now().uptimeNanoseconds
+        startPtr[1] = UInt64(UInt32(bitPattern: frame.timeStamp))
+        startPtr[2] = forceKey ? 1 : 0
+        startPtr[3] = UInt64(frame.rotation.rawValue)
 
         let st = VTCompressionSessionEncodeFrame(
             active,
@@ -182,6 +214,9 @@ private final class VideoToolboxH264Encoder: NSObject, RTCVideoEncoder {
         if st != noErr {
             print("[VT] VTCompressionSessionEncodeFrame failed: \(st)")
             startPtr.deallocate()
+            if forceKey {
+                lock.withLock { pendingForceKeyframe = true }
+            }
             // Re-create session cleanly if hardware encoder session was reset (e.g., GPU switch/sleep)
             if st == kVTInvalidSessionErr {
                 _ = release()
@@ -194,7 +229,7 @@ private final class VideoToolboxH264Encoder: NSObject, RTCVideoEncoder {
     func setBitrate(_ bitrateKbit: UInt32, framerate: UInt32) -> Int32 {
         lock.withLock {
             targetBitrateBps = max(1_000_000, min(65_000_000, bitrateKbit * 1000))
-            targetFps = max(15, min(120, framerate))
+            targetFps = max(30, min(120, framerate))
             if let s = session {
                 applyRateProperties(to: s, bps: targetBitrateBps, fps: targetFps)
             }
@@ -217,18 +252,25 @@ private final class VideoToolboxH264Encoder: NSObject, RTCVideoEncoder {
         var created: VTCompressionSession?
         var hwUsed = preferHardware
 
-        let cb: VTCompressionOutputCallback = { refcon, srcRef, status, _, sb in
+        let cb: VTCompressionOutputCallback = { refcon, srcRef, status, infoFlags, sb in
             guard let srcRef else { return }
             let ptr = srcRef.assumingMemoryBound(to: UInt64.self)
             let startNs = ptr[0]
             let rtpTs = UInt32(ptr[1])
+            let wasForcedKey = ptr[2] == 1
+            let rotRaw = Int(ptr[3])
             ptr.deallocate()
-            guard status == noErr, let sb, let refcon else {
-                print("[VT] outputCallback error status=\(status) hasSb=\(sb != nil)")
+            guard let refcon else { return }
+            let enc = Unmanaged<VideoToolboxH264Encoder>.fromOpaque(refcon).takeUnretainedValue()
+            guard status == noErr, let sb else {
+                print("[VT] outputCallback error status=\(status) infoFlags=\(infoFlags.rawValue) hasSb=\(sb != nil)")
+                if wasForcedKey {
+                    enc.requestNextKeyframe()
+                }
                 return
             }
-            let enc = Unmanaged<VideoToolboxH264Encoder>.fromOpaque(refcon).takeUnretainedValue()
-            enc.handleSample(sb, startNs: startNs, rtpTs: rtpTs)
+            let rot = RTCVideoRotation(rawValue: rotRaw) ?? ._0
+            enc.handleSample(sb, startNs: startNs, rtpTs: rtpTs, rotation: rot)
         }
 
         var specsToTry: [([CFString: Any], Bool, Bool)] = []
@@ -385,10 +427,10 @@ private final class VideoToolboxH264Encoder: NSObject, RTCVideoEncoder {
         return pb
     }
 
-    private func handleSample(_ sb: CMSampleBuffer, startNs: UInt64, rtpTs: UInt32) {
+    private func handleSample(_ sb: CMSampleBuffer, startNs: UInt64, rtpTs: UInt32, rotation: RTCVideoRotation) {
         let nowNs = DispatchTime.now().uptimeNanoseconds
         let ms = Double(nowNs &- startNs) / 1_000_000.0
-        let hwUsed = lock.withLock { actualHardwareUsed }
+        let (hwUsed, mode) = lock.withLock { (actualHardwareUsed, codecMode) }
         telemetry.record(encodeMs: ms, hardwareUsed: hwUsed)
 
         guard let cb = lock.withLock({ callback }) else { return }
@@ -441,7 +483,8 @@ private final class VideoToolboxH264Encoder: NSObject, RTCVideoEncoder {
         img.encodedHeight = encH
         img.timeStamp = rtpTs
         img.frameType = isKey ? .videoFrameKey : .videoFrameDelta
-        img.contentType = .screenshare
+        img.rotation = rotation
+        img.contentType = (mode == .screensharing) ? .screenshare : .unspecified
         img.qp = NSNumber(value: 25)
 
         let spec = RTCCodecSpecificInfoH264()

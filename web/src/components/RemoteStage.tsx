@@ -103,12 +103,18 @@ export const RemoteStage: React.FC<Props> = ({
   useEffect(() => {
     const video = videoRef.current;
     if (!video || !stream) return;
+    video.muted = true;
+    video.playsInline = true;
+    video.autoplay = true;
     video.srcObject = stream;
     video.play().catch(() => undefined);
 
-    // Ensure WebRTC delivers a keyframe if desktop is idle on initial connect (especially on Safari/Tailscale)
+    // Ensure WebRTC delivers a keyframe if desktop is idle on initial connect and keep playback running on iPadOS Safari
     const timer = window.setInterval(() => {
-      if (video.videoWidth > 0 && video.readyState >= 2) {
+      if (video.paused && video.readyState >= 2) {
+        video.play().catch(() => undefined);
+      }
+      if (video.videoWidth > 0 && video.readyState >= 2 && !video.paused) {
         window.clearInterval(timer);
         return;
       }
@@ -290,6 +296,9 @@ export const RemoteStage: React.FC<Props> = ({
   const handlePointerDown = (e: React.PointerEvent<HTMLVideoElement>) => {
     if (e.pointerType === 'touch') return;
     e.preventDefault();
+    if (e.currentTarget.paused) {
+      e.currentTarget.play().catch(() => undefined);
+    }
     if (config.pointerLock && !document.pointerLockElement && e.currentTarget.requestPointerLock) {
       try {
         e.currentTarget.requestPointerLock();
@@ -324,6 +333,9 @@ export const RemoteStage: React.FC<Props> = ({
   };
 
   const handleTouchStart = (e: React.TouchEvent<HTMLVideoElement>) => {
+    if (e.currentTarget.paused) {
+      e.currentTarget.play().catch(() => undefined);
+    }
     if (!config.touchMode) return;
     e.preventDefault();
     const ts = touchStateRef.current;
@@ -487,7 +499,6 @@ export const RemoteStage: React.FC<Props> = ({
         <video
           ref={videoRef}
           className="stream-video hide-cursor"
-          style={{ transform: 'translateZ(0)' }}
           autoPlay
           playsInline
           muted

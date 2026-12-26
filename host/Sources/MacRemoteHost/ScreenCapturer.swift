@@ -165,14 +165,20 @@ final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
 
     /// Re-emits the latest captured frame and activates a short 150ms burst window so newly connected WebRTC peers on idle desktops receive steady frames immediately.
     func resendLastFrameIfNeeded() {
-        let ts = Int64(DispatchTime.now().uptimeNanoseconds)
-        let pb = stateLock.withLock { () -> CVPixelBuffer? in
-            startupBoostUntilNs = max(startupBoostUntilNs, ts &+ 2_000_000_000)
-            lastDeliveredNs = ts
-            return lastPixelBuffer
+        videoQueue.async { [weak self] in
+            guard let self else { return }
+            let rawNow = Int64(DispatchTime.now().uptimeNanoseconds)
+            let result = self.stateLock.withLock { () -> (CVPixelBuffer?, Int64) in
+                guard self.isRunning else { return (nil, 0) }
+                let ts = max(rawNow, self.lastDeliveredNs &+ 1_000_000)
+                self.startupBoostUntilNs = max(self.startupBoostUntilNs, ts &+ 2_000_000_000)
+                self.lastDeliveredNs = ts
+                return (self.lastPixelBuffer, ts)
+            }
+            if let pb = result.0 {
+                self.delegate?.screenCapturer(self, didCapture: pb, timestampNs: result.1)
+            }
         }
-        guard let pb else { return }
-        delegate?.screenCapturer(self, didCapture: pb, timestampNs: ts)
     }
 
     private func startKeepaliveLoop() {
@@ -187,18 +193,19 @@ final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
 
         timer.setEventHandler { [weak self] in
             guard let self else { return }
-            let now = Int64(DispatchTime.now().uptimeNanoseconds)
-            let pbToSend: CVPixelBuffer? = self.stateLock.withLock {
-                guard self.isRunning, let pb = self.lastPixelBuffer else { return nil }
-                let sinceDeliveredMs = (now &- self.lastDeliveredNs) / 1_000_000
-                let inBoost = now < self.startupBoostUntilNs
+            let rawNow = Int64(DispatchTime.now().uptimeNanoseconds)
+            let result: (CVPixelBuffer?, Int64) = self.stateLock.withLock {
+                guard self.isRunning, let pb = self.lastPixelBuffer else { return (nil, 0) }
+                let sinceDeliveredMs = (rawNow &- self.lastDeliveredNs) / 1_000_000
+                let inBoost = rawNow < self.startupBoostUntilNs
                 let thresholdMs: Int64 = inBoost ? 140 : 480
-                guard sinceDeliveredMs >= thresholdMs else { return nil }
-                self.lastDeliveredNs = now
-                return pb
+                guard sinceDeliveredMs >= thresholdMs else { return (nil, 0) }
+                let ts = max(rawNow, self.lastDeliveredNs &+ 1_000_000)
+                self.lastDeliveredNs = ts
+                return (pb, ts)
             }
-            if let pb = pbToSend {
-                self.delegate?.screenCapturer(self, didCapture: pb, timestampNs: now)
+            if let pb = result.0 {
+                self.delegate?.screenCapturer(self, didCapture: pb, timestampNs: result.1)
             }
         }
         timer.resume()
@@ -234,17 +241,19 @@ final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         }
 
         guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
-        let ts = Int64(DispatchTime.now().uptimeNanoseconds)
+        let rawNow = Int64(DispatchTime.now().uptimeNanoseconds)
 
-        stateLock.lock()
-        lastPixelBuffer = pixelBuffer
-        lastRealFrameNs = ts
-        lastDeliveredNs = ts
-        frameTimestampsNs.append(ts)
-        let cutoff = ts - 1_000_000_000
-        frameTimestampsNs.removeAll { $0 < cutoff }
-        captureFps = Double(frameTimestampsNs.count)
-        stateLock.unlock()
+        let ts: Int64 = stateLock.withLock {
+            let monotonicTs = max(rawNow, lastDeliveredNs &+ 1_000_000)
+            lastPixelBuffer = pixelBuffer
+            lastRealFrameNs = monotonicTs
+            lastDeliveredNs = monotonicTs
+            frameTimestampsNs.append(monotonicTs)
+            let cutoff = monotonicTs - 1_000_000_000
+            frameTimestampsNs.removeAll { $0 < cutoff }
+            captureFps = Double(frameTimestampsNs.count)
+            return monotonicTs
+        }
 
         delegate?.screenCapturer(self, didCapture: pixelBuffer, timestampNs: ts)
     }

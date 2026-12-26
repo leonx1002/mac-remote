@@ -279,7 +279,8 @@ final class WebRTCManager: NSObject, ScreenCapturerDelegate {
             }
         }
 
-        session.createAndSendOffer(preferBaseline: config.streamingMode == "low-latency" || config.profile == "gaming")
+        // Prefer High/Main CABAC first (zero B-frames with AllowFrameReordering=false, ~30% smaller keyframes & sharper 1440p text on iPad/Mac)
+        session.createAndSendOffer(preferBaseline: false)
         applyBitrateParametersToAllPeers()
     }
 
@@ -460,7 +461,7 @@ final class WebRTCManager: NSObject, ScreenCapturerDelegate {
         for peer in activePeers {
             peer.applyEncodingParameters(
                 maxBitrateBps: bitrateBps,
-                minBitrateBps: max(1_500_000, bitrateBps / 4),
+                minBitrateBps: max(800_000, min(2_000_000, bitrateBps / 6)),
                 maxFramerate: profile.fps,
                 maintainResolution: maintainResolution
             )
@@ -669,7 +670,7 @@ private final class PeerSession: NSObject, RTCPeerConnectionDelegate, RTCDataCha
         let enc = RTCRtpEncodingParameters()
         enc.isActive = true
         enc.maxBitrateBps = NSNumber(value: 14_000_000)
-        enc.minBitrateBps = NSNumber(value: 2_000_000)
+        enc.minBitrateBps = NSNumber(value: 1_000_000)
         enc.maxFramerate = NSNumber(value: 60)
         enc.networkPriority = .high
         enc.bitratePriority = 4.0
@@ -748,7 +749,7 @@ private final class PeerSession: NSObject, RTCPeerConnectionDelegate, RTCDataCha
             enc.bitratePriority = 4.0
         }
         sender.parameters = params
-        peerConnection?.setBweMinBitrateBps(NSNumber(value: minBitrateBps), currentBitrateBps: NSNumber(value: max(minBitrateBps, min(maxBitrateBps, 12_000_000))), maxBitrateBps: NSNumber(value: maxBitrateBps))
+        peerConnection?.setBweMinBitrateBps(NSNumber(value: minBitrateBps), currentBitrateBps: NSNumber(value: max(minBitrateBps, min(maxBitrateBps, 8_000_000))), maxBitrateBps: NSNumber(value: maxBitrateBps))
     }
 
     func updateEncodeHints(encodeMs: Double, captureFps: Double) {
