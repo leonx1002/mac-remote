@@ -66,13 +66,34 @@ class CDPClient {
         else resolve(msg.result);
       }
     });
+    this.ws.addEventListener('close', () => {
+      for (const { reject } of this.pending.values()) {
+        reject(new Error('CDP WebSocket closed unexpectedly'));
+      }
+      this.pending.clear();
+    });
   }
 
   async send(method, params = {}) {
     await this.ready;
     const id = this.nextId++;
     return new Promise((resolve, reject) => {
-      this.pending.set(id, { resolve, reject });
+      const timer = setTimeout(() => {
+        if (this.pending.has(id)) {
+          this.pending.delete(id);
+          reject(new Error(`CDP timeout calling ${method}`));
+        }
+      }, 20000);
+      this.pending.set(id, {
+        resolve: (v) => {
+          clearTimeout(timer);
+          resolve(v);
+        },
+        reject: (e) => {
+          clearTimeout(timer);
+          reject(e);
+        },
+      });
       this.ws.send(JSON.stringify({ id, method, params }));
     });
   }
@@ -201,6 +222,8 @@ async function main() {
         '--ignore-certificate-errors',
         '--autoplay-policy=no-user-gesture-required',
         '--no-first-run',
+        '--disable-component-update',
+        '--disable-background-networking',
         '--disable-gpu-sandbox',
         `https://127.0.0.1:${HTTPS_PORT}`,
       ],
@@ -222,6 +245,7 @@ async function main() {
       await sleep(250);
     }
     assert(wsUrl, 'Failed to connect to Chrome CDP');
+    console.log('[E2E] CDP connected, enabling Page & Runtime...');
     cdp = new CDPClient(wsUrl);
     await cdp.send('Page.enable');
     await cdp.send('Runtime.enable');
@@ -238,6 +262,7 @@ async function main() {
       await sleep(250);
     }
     assert.ok(bodyText.includes('Anmelden'), `Expected LoginView, got: ${bodyText}`);
+    console.log('[E2E] LoginView loaded, submitting credentials...');
 
     // Fill username + password & submit
     await cdp.evalJS(`(() => {
@@ -251,16 +276,17 @@ async function main() {
     await sleep(100);
     await cdp.evalJS(`document.querySelector('button[type="submit"]').click()`);
 
-    // Wait for authenticated HomeView with Profiles
+    // Wait for authenticated HomeView with Smart Streaming & manual profiles
     for (let i = 0; i < 25; i++) {
       bodyText = await cdp.evalJS(`document.body.innerText`);
-      if (bodyText.includes('Mit Mac verbinden') && bodyText.includes('Gaming')) break;
+      if (bodyText.includes('Mit Mac verbinden') && bodyText.includes('Smart Streaming') && bodyText.includes('Gaming')) break;
       await sleep(250);
     }
     assert.ok(bodyText.includes('Mit Mac verbinden'), `Expected HomeView after login, got: ${bodyText}`);
+    console.log('[E2E] HomeView loaded, selecting Smart Streaming & connecting...');
 
-    // Select Gaming profile and connect WebRTC
-    await cdp.evalJS(`Array.from(document.querySelectorAll('.profile-pill')).find(b => b.innerText.includes('Gaming')).click()`);
+    // Select Smart Streaming profile and connect WebRTC
+    await cdp.evalJS(`Array.from(document.querySelectorAll('.profile-pill')).find(b => b.innerText.includes('Smart Streaming')).click()`);
     await sleep(100);
     await cdp.evalJS(`Array.from(document.querySelectorAll('button')).find(b => b.innerText.includes('Mit Mac verbinden')).click()`);
 
@@ -288,14 +314,46 @@ async function main() {
       console.log('[E2E] Host logs:\n' + hostOutput);
     }
     assert.ok(streamMetrics && streamMetrics.videoWidth > 0, 'Video element never received frames');
+    assert.ok(streamMetrics.videoHeight >= 1080, `Expected >= 1080p under local LAN, got ${streamMetrics.videoWidth}x${streamMetrics.videoHeight}`);
+    assert.ok(streamMetrics.overlayText.includes('Smart Streaming'));
+    assert.ok(streamMetrics.overlayText.includes('Qualitätsstufe'));
+    assert.ok(streamMetrics.overlayText.includes('Zielbitrate'));
+    assert.ok(streamMetrics.overlayText.includes('Netzwerk-BW'));
     assert.ok(streamMetrics.overlayText.includes('Ping / Jitter'));
     assert.ok(streamMetrics.overlayText.includes('Decoder'));
     assert.ok(streamMetrics.overlayText.includes('H264 HW'));
 
-    await sleep(1500);
+    await sleep(2200);
     const sustained = await cdp.evalJS(`document.querySelector('.perf-overlay')?.innerText || ''`);
-    console.log('[E2E] Sustained telemetry:\n' + sustained);
-    assert.match(sustained, /[1-9]\d*\s+fps/);
+    console.log('[E2E] Sustained Smart Streaming telemetry:\n' + sustained);
+    assert.ok(sustained.includes('Aktiv'), `Expected active Smart Streaming HUD, got: ${sustained}`);
+    assert.match(sustained, /([4-9]\d|\d{3})\s+fps/);
+
+    // Verify SettingsModal switch to Manual disables Smart Streaming cleanly and exposes manual controls
+    await cdp.evalJS(`document.querySelector('button[title="Qualität & Einstellungen"]').click()`);
+    await sleep(150);
+    const settingsText = await cdp.evalJS(`document.querySelector('.modal-panel')?.innerText || ''`);
+    assert.ok(settingsText.includes('Automatische Auflösungsanpassung'), 'Expected Smart toggles in SettingsModal');
+    await cdp.evalJS(`(() => {
+      const sel = document.querySelector('.modal-panel select.setting-select');
+      sel.value = 'manual';
+      sel.dispatchEvent(new Event('change', { bubbles: true }));
+    })()`);
+    await sleep(600);
+    const manualSettingsText = await cdp.evalJS(`document.querySelector('.modal-panel')?.innerText || ''`);
+    assert.ok(manualSettingsText.includes('Latenz-Strategie'), 'Expected manual strategy selector after switching to manual');
+    await cdp.evalJS(`document.querySelector('.modal-panel button[aria-label="Schließen"]').click()`);
+    await sleep(600);
+    const manualOverlayText = await cdp.evalJS(`document.querySelector('.perf-overlay')?.innerText || ''`);
+    assert.ok(manualOverlayText.includes('Inaktiv'), `Expected Inaktiv after manual switch, got: ${manualOverlayText}`);
+
+    // Verify 4-mode BenchmarkModal UI renders cleanly
+    await cdp.evalJS(`document.querySelector('button[title="Benchmark & Profilvergleich"]').click()`);
+    await sleep(150);
+    const benchText = await cdp.evalJS(`document.querySelector('.modal-panel')?.innerText || ''`);
+    assert.ok(benchText.includes('4-Modi-Benchmark starten'), 'Expected 4-mode Benchmark CTA');
+    await cdp.evalJS(`document.querySelector('.modal-panel button[aria-label="Schließen"]').click()`);
+    await sleep(150);
 
     // Disconnect & Logout
     await cdp.evalJS(`Array.from(document.querySelectorAll('.control-bar button')).find(b => b.innerText.includes('Trennen')).click()`);

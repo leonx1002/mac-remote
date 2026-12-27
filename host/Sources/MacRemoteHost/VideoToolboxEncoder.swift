@@ -7,14 +7,18 @@ import CoreVideo
 final class EncoderTelemetry {
     private let lock = NSLock()
     private var emaEncodeMs: Double = 0
+    private var emaFrameBytes: Double = 0
     private var encodedTimestampsNs: [Int64] = []
     private var lastHardwareUsed: Bool = true
     private var lastCodecName: String = "H.264"
 
-    func record(encodeMs: Double, hardwareUsed: Bool, codecName: String = "H.264") {
+    func record(encodeMs: Double, hardwareUsed: Bool, codecName: String = "H.264", frameBytes: Int = 0) {
         let now = Int64(DispatchTime.now().uptimeNanoseconds)
         lock.lock()
         emaEncodeMs = emaEncodeMs == 0 ? encodeMs : (emaEncodeMs * 0.85 + encodeMs * 0.15)
+        if frameBytes > 0 {
+            emaFrameBytes = emaFrameBytes == 0 ? Double(frameBytes) : (emaFrameBytes * 0.82 + Double(frameBytes) * 0.18)
+        }
         lastHardwareUsed = hardwareUsed
         lastCodecName = codecName
         encodedTimestampsNs.append(now)
@@ -23,13 +27,13 @@ final class EncoderTelemetry {
         lock.unlock()
     }
 
-    func snapshot() -> (encodeTimeMs: Double, encodedFps: Double, hardwareAccelerated: Bool, codecName: String) {
+    func snapshot() -> (encodeTimeMs: Double, encodedFps: Double, hardwareAccelerated: Bool, codecName: String, avgFrameBytes: Int) {
         let now = Int64(DispatchTime.now().uptimeNanoseconds)
         lock.lock()
         defer { lock.unlock() }
         let cutoff = now - 1_000_000_000
         encodedTimestampsNs.removeAll { $0 < cutoff }
-        return ((emaEncodeMs * 10).rounded() / 10, Double(encodedTimestampsNs.count), lastHardwareUsed, lastCodecName)
+        return ((emaEncodeMs * 10).rounded() / 10, Double(encodedTimestampsNs.count), lastHardwareUsed, lastCodecName, Int(emaFrameBytes.rounded()))
     }
 }
 
@@ -98,7 +102,7 @@ private final class InstrumentedFallbackEncoder: NSObject, RTCVideoEncoder {
                 let startNs = self.timingLock.withLock { self.startTimeByRtpTs.removeValue(forKey: img.timeStamp) }
                 if let startNs {
                     let ms = Double(endNs &- startNs) / 1_000_000.0
-                    self.telemetry.record(encodeMs: ms, hardwareUsed: false, codecName: self.codecName)
+                    self.telemetry.record(encodeMs: ms, hardwareUsed: false, codecName: self.codecName, frameBytes: Int(img.buffer.count))
                 }
             }
             return callback?(img, info) ?? false
@@ -496,9 +500,11 @@ private final class VideoToolboxH264Encoder: NSObject, RTCVideoEncoder {
         let nowNs = DispatchTime.now().uptimeNanoseconds
         let ms = Double(nowNs &- startNs) / 1_000_000.0
         let (hwUsed, mode) = lock.withLock { (actualHardwareUsed, codecMode) }
-        telemetry.record(encodeMs: ms, hardwareUsed: hwUsed)
 
-        guard let cb = lock.withLock({ callback }) else { return }
+        guard let cb = lock.withLock({ callback }) else {
+            telemetry.record(encodeMs: ms, hardwareUsed: hwUsed)
+            return
+        }
 
         var isKey = true
         if let arr = CMSampleBufferGetSampleAttachmentsArray(sb, createIfNecessary: false) as? [[AnyHashable: Any]],
@@ -540,6 +546,7 @@ private final class VideoToolboxH264Encoder: NSObject, RTCVideoEncoder {
             off += nLen
         }
         guard out.length > 0 else { return }
+        telemetry.record(encodeMs: ms, hardwareUsed: hwUsed, frameBytes: out.length)
 
         let (encW, encH) = lock.withLock { (width, height) }
         let img = RTCEncodedImage()

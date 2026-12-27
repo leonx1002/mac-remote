@@ -78,20 +78,22 @@ Für wechselnde fremde Laptops empfehlen wir **Tailscale Funnel**. Auf dem fremd
 
 ---
 
-## 5. Profile, Steuerung & Performance-Dashboard
+## 5. Smart Streaming, Profile & Performance-Dashboard
 
-### 3 optimierte Streaming-Profile
-- **Remote Work**: Scharfer Text für Code & Office, geordnete Eingabe, **Zwischenablage-Synchronisation**, adaptive Bitrate bis 1440p/4K.
-- **Gaming**: Maximale Priorität auf **niedrigste Eingabelatenz** (`queueDepth = 1`, `0` B-Frames, direktes Senden jeder Mausbewegung ohne Frame-Batching, `maintainFramerate`).
-- **High Quality**: Maximale Auflösung und hohe Bitrate für Medien und detaillierte Grafiken.
+### Smart Streaming (Standardmäßig aktiv) & Manuelle Profile
+- **Smart Streaming (Automatisch)**: Geschlossene Echtzeit-Steuerung über Host- & Client-Telemetrie (Bandbreite, RTT, Jitter, Paketverlust, VideoToolbox-Encoderlast, Client-Decoderzeit & Inhaltsaktivität). Wählt dynamisch Qualitätsstufen von `960×540 @ 24 FPS` bis `2560×1440 @ 60 FPS` (mit Hysterese, EMA-Glättung, Anti-Oszillation & sofortiger Rückkehr aus dem statischen Energiespar-Keepalive), ohne vom Nutzer gesetzte Maximalwerte oder Client-/Display-Limits zu überschreiten.
+- **Remote Work (Manuell)**: Scharfer Text für Code & Office, geordnete Eingabe, **Zwischenablage-Synchronisation**, `maintainResolution`.
+- **Gaming (Manuell)**: Maximale Priorität auf **niedrigste Eingabelatenz** (`queueDepth = 1`, `0` B-Frames, direktes Senden jeder Mausbewegung, `maintainFramerate`).
+- **High Quality (Manuell)**: 1440p-Auflösung und hohe Bitrate für Medien und detaillierte Grafiken.
 
-### Live Performance-Dashboard & Benchmark-Modus
+In den **Einstellungen** lässt sich jederzeit zwischen **Automatisch (Smart Streaming)** (mit den Einzelschaltern *Automatische Auflösungsanpassung*, *Automatische FPS-Anpassung*, *Adaptive Bitrate*, *Inhaltsabhängige Optimierung* sowie *Maximaler Auflösung/FPS*) und dem klassischen **Manuellen Modus** umschalten.
+
+### Live Performance-Dashboard & 4-Modi-Benchmark
 Im Stream kannst du oben rechts das erweiterte **Performance-Dashboard** einblenden:
-- **FPS** (Browser & Host), **Auflösung**, **Bitrate**
-- **Ping & Jitter**, **Paketverlust & Drops**
-- **Encode- & Decode-Zeit**, **Decoder-Typ** (`Hardware/Browser`), **CPU-Last**
-- **Verbindungspfad** (`LAN Direkt`, `P2P Direkt (STUN)`, `TURN Relay`)
-- **Benchmark-Modus**: Vergleicht Profile automatisch über eine kurze Messphase und zeigt die gemessenen FPS, Latenzen und Bitraten direkt nebeneinander an.
+- **Smart Streaming** (`Aktiv`/`Inaktiv`), **Qualitätsstufe** & erkannte Szene, **Zielbitrate** & **gemessene Netzwerkbandbreite**
+- **FPS** (Browser & Host), **Auflösung**, **Bitrate**, **letzte automatische Anpassung & Grund**
+- **Ping & Jitter**, **Paketverlust & Drops**, **Encode- & Decode-Zeit**, **Decoder-Typ**, **CPU-Last**, **GPU-Upscaling** und **Verbindungspfad** (`LAN Direkt`, `P2P Direkt (STUN)`, `TURN Relay`)
+- **4-Modi-Benchmark**: Vergleicht *Remote Work (Manuell)*, *Gaming (Manuell)*, *High Quality (Manuell)* und *Smart Streaming (Auto)* direkt nebeneinander inkl. FPS-Stabilität, RTT/Jitter, Paketverlust, Enc/Dec-Zeit und Anpassungszähler.
 
 ### Touch-Steuerung (iPad & iPhone)
 - **1 Finger tippen**: Linksklick (Doppeltippen = Doppelklick)

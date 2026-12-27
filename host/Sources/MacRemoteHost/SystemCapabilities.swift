@@ -33,6 +33,8 @@ struct HostPublicInfoPayload: Codable {
     let macModel: String
     let macOSVersion: String
     let version: String
+    let protocolVersion: Int
+    let supportedFeatures: [String]
     let online: Bool
     let requiresApproval: Bool
     let authConfigured: Bool
@@ -54,7 +56,9 @@ struct HostUrlsPayload: Codable {
 }
 
 final class SystemCapabilities {
-    static let appVersion = "1.0.0"
+    static var appVersion: String {
+        AppUpdater.currentVersion
+    }
 
     private static var prevCpuTicks: (user: UInt64, system: UInt64, idle: UInt64, nice: UInt64)?
 

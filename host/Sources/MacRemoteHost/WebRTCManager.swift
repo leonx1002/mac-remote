@@ -3,86 +3,6 @@ import AppKit
 import WebRTC
 import CoreVideo
 
-struct ClientCapabilitiesPayload: Codable {
-    let maxWidth: Int?
-    let maxHeight: Int?
-    let dpr: Double?
-    let refreshRateHz: Int?
-    let supportsHevc: Bool?
-    let supportsH264: Bool?
-    let supportsPointerLock: Bool?
-    let touchCapable: Bool?
-}
-
-struct StreamConfigPayload: Codable, Equatable {
-    var resolution: String // auto, 720p, 1080p, 1440p, 4k
-    var fps: String        // "auto", "30", "60", "90", "120"
-    var bitrateMode: String // auto, manual
-    var manualBitrateKbps: Int
-    var streamingMode: String // low-latency, balanced, high-quality
-    var profile: String?      // remote-work, gaming, high-quality
-    var codec: String // auto, h264, hevc
-    var hardwareEncoding: Bool
-    var hideRemoteCursor: Bool?
-
-    static let `default` = StreamConfigPayload(
-        resolution: "auto",
-        fps: "auto",
-        bitrateMode: "auto",
-        manualBitrateKbps: 15000,
-        streamingMode: "low-latency",
-        profile: "remote-work",
-        codec: "h264",
-        hardwareEncoding: true
-    )
-
-    // Tolerate number or string for fps sent from JSON
-    enum CodingKeys: String, CodingKey {
-        case resolution, fps, bitrateMode, manualBitrateKbps, streamingMode, profile, codec, hardwareEncoding, hideRemoteCursor
-    }
-
-    init(
-        resolution: String,
-        fps: String,
-        bitrateMode: String,
-        manualBitrateKbps: Int,
-        streamingMode: String,
-        profile: String? = "remote-work",
-        codec: String,
-        hardwareEncoding: Bool,
-        hideRemoteCursor: Bool? = false
-    ) {
-        self.resolution = resolution
-        self.fps = fps
-        self.bitrateMode = bitrateMode
-        self.manualBitrateKbps = manualBitrateKbps
-        self.streamingMode = streamingMode
-        self.profile = profile
-        self.codec = codec
-        self.hardwareEncoding = hardwareEncoding
-        self.hideRemoteCursor = hideRemoteCursor
-    }
-
-    init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        resolution = try c.decodeIfPresent(String.self, forKey: .resolution) ?? "auto"
-        if let s = try? c.decode(String.self, forKey: .fps) {
-            fps = s
-        } else if let n = try? c.decode(Int.self, forKey: .fps) {
-            fps = String(n)
-        } else {
-            fps = "auto"
-        }
-        bitrateMode = try c.decodeIfPresent(String.self, forKey: .bitrateMode) ?? "auto"
-        manualBitrateKbps = try c.decodeIfPresent(Int.self, forKey: .manualBitrateKbps) ?? 15000
-        streamingMode = try c.decodeIfPresent(String.self, forKey: .streamingMode) ?? "low-latency"
-        profile = try c.decodeIfPresent(String.self, forKey: .profile) ?? "remote-work"
-        codec = try c.decodeIfPresent(String.self, forKey: .codec) ?? "h264"
-        hardwareEncoding = try c.decodeIfPresent(Bool.self, forKey: .hardwareEncoding) ?? true
-        hideRemoteCursor = try c.decodeIfPresent(Bool.self, forKey: .hideRemoteCursor) ?? false
-    }
-}
-
 struct ActiveClientSessionInfo: Identifiable {
     let id: String
     let deviceName: String
@@ -115,11 +35,13 @@ final class WebRTCManager: NSObject, ScreenCapturerDelegate {
     private var pendingApprovals: [String: (deviceName: String, clientIP: String, config: StreamConfigPayload, caps: ClientCapabilitiesPayload?, sendSignal: ([String: Any]) -> Void)] = [:]
     private var appNapActivity: NSObjectProtocol?
     private var statsTimer: DispatchSourceTimer?
+    private let smartController = SmartStreamingController()
     private var currentConfig: StreamConfigPayload = .default
     private var currentClientCaps: ClientCapabilitiesPayload?
-    private var adaptiveScaleFactor: Double = 1.0
-    private var adaptiveBitrateKbps: Int = 15000
-    private var lastAdaptiveCheck = Date.distantPast
+    private var latestDecision: SmartControlDecision?
+    private var latestClientTelemetry: SanitizedClientTelemetry?
+    private var activeDisplayID: CGDirectDisplayID = CGMainDisplayID()
+    private var lastSmartStepNs: Int64 = 0
     private var captureStarted = false
     private lazy var videoCapturer = RTCVideoCapturer(delegate: videoSource)
 
@@ -237,6 +159,18 @@ final class WebRTCManager: NSObject, ScreenCapturerDelegate {
             onConfigUpdate: { [weak self] nextConfig in
                 self?.applyStreamConfig(nextConfig, clientCaps: nil)
             },
+            onClientTelemetry: { [weak self] telemetry in
+                self?.sessionLock.withLock {
+                    self?.latestClientTelemetry = telemetry
+                }
+            },
+            onRejectedTelemetry: { [weak self] in
+                self?.smartController.recordRejectedTelemetry()
+            },
+            onNetworkEvent: { [weak self] reason in
+                let nowSec = Double(DispatchTime.now().uptimeNanoseconds) / 1_000_000_000.0
+                self?.smartController.notifyReconnectOrNetworkShift(now: nowSec, reason: reason)
+            },
             onClosed: { [weak self] sid in
                 self?.removeSession(sid)
             }
@@ -266,9 +200,10 @@ final class WebRTCManager: NSObject, ScreenCapturerDelegate {
         if shouldStartCapture {
             Task { [weak self] in
                 guard let self else { return }
-                let profile = self.computeCaptureProfile()
+                let profile = self.activeCaptureProfile()
                 do {
                     try await self.capturer.start(profile: profile)
+                    self.smartController.markDecisionAppliedSucceeded()
                 } catch {
                     self.sessionLock.withLock {
                         self.captureStarted = false
@@ -281,7 +216,7 @@ final class WebRTCManager: NSObject, ScreenCapturerDelegate {
 
         // Negotiate user's chosen codec (default: H.264 High CABAC with zero B-frames for sub-10ms HW encode)
         session.createAndSendOffer(preferredCodec: config.codec)
-        applyBitrateParametersToAllPeers()
+        applyLatestDecisionToPeers()
     }
 
     func handleAnswer(sessionId: String, sdp: String) {
@@ -353,122 +288,132 @@ final class WebRTCManager: NSObject, ScreenCapturerDelegate {
         }
     }
 
-    // MARK: - Stream Config & Adaptive Bitrate
-    private func applyStreamConfig(_ config: StreamConfigPayload, clientCaps: ClientCapabilitiesPayload?) {
-        sessionLock.lock()
-        self.currentConfig = config
-        if let caps = clientCaps {
-            self.currentClientCaps = caps
-        }
-        encoderFactory.hardwareEncodingEnabled = config.hardwareEncoding
-        encoderFactory.lowLatencyMode = (config.streamingMode == "low-latency")
-        adaptiveScaleFactor = 1.0
-        adaptiveBitrateKbps = recommendedBitrateKbps(for: config)
-        let running = captureStarted
-        sessionLock.unlock()
-
-        let profile = computeCaptureProfile()
-        inputInjector.setDisplayID(profile.displayID)
-        if running {
-            Task { [weak self] in
-                await self?.capturer.reconfigure(profile: profile)
-            }
-        }
-        applyBitrateParametersToAllPeers()
-    }
-
-    private func computeCaptureProfile() -> CaptureProfile {
-        sessionLock.lock()
-        let cfg = currentConfig
-        let caps = currentClientCaps
-        let scale = adaptiveScaleFactor
-        sessionLock.unlock()
-
+    // MARK: - Smart Streaming Config & Adaptive Control
+    private func currentHostDisplayBounds() -> HostDisplayBounds {
         let displays = SystemCapabilities.queryDisplays()
         let main = displays.first(where: { $0.isMain }) ?? displays.first
-        let dispW = main?.width ?? 1920
-        let dispH = main?.height ?? 1080
-        let dispHz = max(30, main?.refreshRateHz ?? 60)
+        let bounds = HostDisplayBounds(
+            displayId: main?.id ?? CGMainDisplayID(),
+            width: main?.width ?? 1920,
+            height: main?.height ?? 1080,
+            refreshRateHz: max(30, main?.refreshRateHz ?? 60)
+        )
+        sessionLock.withLock { activeDisplayID = bounds.displayId }
+        return bounds
+    }
 
-        let aspect = Double(dispW) / Double(max(1, dispH))
-        let targetMaxHeight: Int
-        switch cfg.resolution {
-        case "720p": targetMaxHeight = 720
-        case "1080p": targetMaxHeight = 1080
-        case "1440p": targetMaxHeight = 1440
-        case "4k": targetMaxHeight = 2160
-        default:
-            if cfg.profile == "high-quality" {
-                let clientH = Int(Double(caps?.maxHeight ?? 1440) * min(2.0, caps?.dpr ?? 1.0))
-                targetMaxHeight = min(dispH, max(1080, min(1440, clientH)))
-            } else {
-                // Keep encode <= ~8-9ms (<= 8192 macroblocks Level 4.0) on Intel QuickSync for locked 60+ FPS
-                targetMaxHeight = min(dispH, 1080)
-            }
-        }
-
-        let clampedH = min(dispH, Int(Double(targetMaxHeight) * scale))
-        let targetH = ScreenCapturer.even(max(480, clampedH))
-        let targetW = ScreenCapturer.even(min(dispW, Int((Double(targetH) * aspect).rounded())))
-
-        let requestedFps: Int
-        if let explicit = Int(cfg.fps) {
-            requestedFps = explicit
-        } else {
-            requestedFps = min(dispHz, caps?.refreshRateHz ?? 60)
-        }
-        let targetFps = max(15, min(dispHz, requestedFps))
-
-        let qDepth = (cfg.profile == "gaming" || cfg.streamingMode == "low-latency") ? 1 : 2
+    private func activeCaptureProfile() -> CaptureProfile {
+        let (cfg, dec, dispId) = sessionLock.withLock { (currentConfig, latestDecision, activeDisplayID) }
+        let fallback = currentHostDisplayBounds()
+        let targetDispId = dispId != 0 ? dispId : fallback.displayId
         return CaptureProfile(
-            displayID: main?.id ?? CGMainDisplayID(),
-            width: targetW,
-            height: targetH,
-            fps: targetFps,
+            displayID: targetDispId,
+            width: dec?.targetWidth ?? min(1920, fallback.width),
+            height: dec?.targetHeight ?? min(1080, fallback.height),
+            fps: dec?.targetFps ?? min(60, fallback.refreshRateHz),
             showsCursor: !(cfg.hideRemoteCursor ?? false),
-            queueDepth: qDepth
+            queueDepth: dec?.queueDepth ?? 1
         )
     }
 
-    private func recommendedBitrateKbps(for config: StreamConfigPayload) -> Int {
-        if config.bitrateMode == "manual" {
-            return max(1000, min(60_000, config.manualBitrateKbps))
+    private func applyStreamConfig(_ config: StreamConfigPayload, clientCaps: ClientCapabilitiesPayload?) {
+        let bounds = currentHostDisplayBounds()
+        let supportsSmart = sessionLock.withLock { () -> Bool in
+            if let caps = clientCaps {
+                self.currentClientCaps = caps
+            }
+            return self.currentClientCaps?.supportsSmartStreaming ?? true
         }
-        let base: Int
-        switch config.resolution {
-        case "720p": base = 5_500
-        case "1080p": base = 8_500
-        case "1440p": base = 14_500
-        case "4k": base = 24_000
-        default: base = (config.profile == "gaming" ? 8_500 : config.profile == "high-quality" ? 14_500 : 10_000)
+        let validated = config.validated(clientSupportsSmart: supportsSmart)
+        let decision = smartController.updateEnvironment(config: validated, clientCaps: clientCaps, hostBounds: bounds)
+
+        let running = sessionLock.withLock { () -> Bool in
+            self.currentConfig = validated
+            self.latestDecision = decision
+            return captureStarted
         }
-        switch config.streamingMode {
-        case "low-latency": return Int(Double(base) * 0.92)
-        case "high-quality": return Int(Double(base) * 1.35)
-        default: return base
+
+        encoderFactory.hardwareEncodingEnabled = validated.hardwareEncoding
+        encoderFactory.lowLatencyMode = decision.lowLatencyEncoder
+        inputInjector.setDisplayID(bounds.displayId)
+        capturer.setIdleKeepaliveFps(decision.idleKeepaliveFps)
+
+        if running {
+            let profile = CaptureProfile(
+                displayID: bounds.displayId,
+                width: decision.targetWidth,
+                height: decision.targetHeight,
+                fps: decision.targetFps,
+                showsCursor: !(validated.hideRemoteCursor ?? false),
+                queueDepth: decision.queueDepth
+            )
+            Task { [weak self] in
+                guard let self else { return }
+                let ok = await self.capturer.reconfigure(profile: profile)
+                if ok {
+                    self.smartController.markDecisionAppliedSucceeded()
+                } else {
+                    let nowSec = Double(DispatchTime.now().uptimeNanoseconds) / 1_000_000_000.0
+                    let fallback = self.smartController.recordApplyFailure(now: nowSec, detail: "Capture-Konfiguration")
+                    self.applyDecisionToRuntime(fallback)
+                }
+            }
         }
+        applyLatestDecisionToPeers()
     }
 
-    private func applyBitrateParametersToAllPeers() {
-        sessionLock.lock()
-        let cfg = currentConfig
-        let bitrateBps = adaptiveBitrateKbps * 1000
-        let activePeers = Array(peers.values)
-        sessionLock.unlock()
-
-        let profile = computeCaptureProfile()
-        let maintainResolution = (cfg.profile == "remote-work" || cfg.profile == "high-quality" || cfg.streamingMode == "high-quality")
+    private func applyLatestDecisionToPeers() {
+        let (dec, activePeers) = sessionLock.withLock { (latestDecision, Array(peers.values)) }
+        guard let dec else { return }
         for peer in activePeers {
             peer.applyEncodingParameters(
-                maxBitrateBps: bitrateBps,
-                minBitrateBps: max(800_000, min(2_000_000, bitrateBps / 6)),
-                maxFramerate: profile.fps,
-                maintainResolution: maintainResolution
+                targetBitrateBps: dec.targetBitrateKbps * 1000,
+                minBitrateBps: dec.minBitrateKbps * 1000,
+                maxFramerate: dec.targetFps,
+                maintainResolution: dec.maintainResolution
             )
         }
     }
 
-    // MARK: - Stats & ABR Loop
+    private func applyDecisionToRuntime(_ decision: SmartControlDecision) {
+        let (cfg, dispId, running) = sessionLock.withLock { () -> (StreamConfigPayload, CGDirectDisplayID, Bool) in
+            latestDecision = decision
+            return (currentConfig, activeDisplayID, captureStarted)
+        }
+        encoderFactory.lowLatencyMode = decision.lowLatencyEncoder
+        if decision.keepaliveChanged {
+            capturer.setIdleKeepaliveFps(decision.idleKeepaliveFps)
+        }
+        if decision.encoderParametersChanged || decision.captureGeometryChanged {
+            applyLatestDecisionToPeers()
+        }
+        if running && decision.captureGeometryChanged {
+            let profile = CaptureProfile(
+                displayID: dispId != 0 ? dispId : CGMainDisplayID(),
+                width: decision.targetWidth,
+                height: decision.targetHeight,
+                fps: decision.targetFps,
+                showsCursor: !(cfg.hideRemoteCursor ?? false),
+                queueDepth: decision.queueDepth
+            )
+            Task { [weak self] in
+                guard let self else { return }
+                let ok = await self.capturer.reconfigure(profile: profile)
+                if ok {
+                    self.smartController.markDecisionAppliedSucceeded()
+                } else {
+                    let nowSec = Double(DispatchTime.now().uptimeNanoseconds) / 1_000_000_000.0
+                    let fallback = self.smartController.recordApplyFailure(now: nowSec, detail: "Auflösung/FPS")
+                    self.sessionLock.withLock { self.latestDecision = fallback }
+                    self.applyLatestDecisionToPeers()
+                }
+            }
+        } else {
+            smartController.markDecisionAppliedSucceeded()
+        }
+    }
+
+    // MARK: - Stats & Smart Streaming Closed-Loop
     private func startStatsLoopIfNeeded() {
         sessionLock.lock()
         if statsTimer != nil {
@@ -487,83 +432,70 @@ final class WebRTCManager: NSObject, ScreenCapturerDelegate {
     }
 
     private func tickStatsAndAdapt() {
-        sessionLock.lock()
-        let activePeers = Array(peers.values)
-        let cfg = currentConfig
-        let scale = adaptiveScaleFactor
-        let targetKbps = adaptiveBitrateKbps
-        sessionLock.unlock()
-
+        let (activePeers, clientTelemetry, currentTargetKbps) = sessionLock.withLock {
+            (Array(peers.values), latestClientTelemetry, latestDecision?.targetBitrateKbps ?? 9_500)
+        }
         guard !activePeers.isEmpty else { return }
 
         let encSnap = encoderTelemetry.snapshot()
+        let capSnap = capturer.telemetrySnapshot()
         let capProfile = capturer.activeProfile()
-        let capFps = capturer.captureFps
         let cpuPct = SystemCapabilities.currentCpuUsagePct()
+        let smartSnap = smartController.statusSnapshot()
+        let scaleFactor = Double(capProfile.height) / Double(max(1, currentHostDisplayBounds().height))
 
+        let primaryPeerId = activePeers.first?.id
         for peer in activePeers {
-            peer.updateEncodeHints(encodeMs: encSnap.encodeTimeMs, captureFps: capFps)
+            peer.updateEncodeHints(encodeMs: encSnap.encodeTimeMs, captureFps: capSnap.captureFps)
             let payload: [String: Any] = [
                 "type": "host_stats",
-                "captureFps": (capFps * 10).rounded() / 10,
+                "captureFps": (capSnap.captureFps * 10).rounded() / 10,
                 "encodedFps": encSnap.encodedFps,
                 "encodeTimeMs": encSnap.encodeTimeMs,
-                "targetBitrateKbps": targetKbps,
+                "targetBitrateKbps": currentTargetKbps,
                 "width": capProfile.width,
                 "height": capProfile.height,
                 "codec": encSnap.codecName,
                 "hardwareAccelerated": encSnap.hardwareAccelerated,
                 "cpuUsagePct": cpuPct,
-                "droppedCaptureFrames": capturer.droppedFrames,
+                "droppedCaptureFrames": capSnap.droppedFrames,
                 "activeResolutionLabel": "\(capProfile.width)x\(capProfile.height)",
-                "adaptiveScaleFactor": scale
+                "adaptiveScaleFactor": (scaleFactor * 100).rounded() / 100,
+                "smartStreaming": smartSnap.toDictionary()
             ]
             peer.sendControlJSON(payload)
 
-            // Collect RTCP stats for adaptive bitrate / resolution tuning
-            peer.collectNetworkStats { [weak self] rttMs, packetsLostDelta, availableOutBps in
+            guard peer.id == primaryPeerId else { continue }
+            peer.collectNetworkStats { [weak self] rttMs, packetsLostDelta, availableOutBps, activeIceType in
                 guard let self else { return }
-                guard cfg.bitrateMode == "auto" else { return }
-                let now = Date()
-                self.sessionLock.lock()
-                guard now.timeIntervalSince(self.lastAdaptiveCheck) >= 2.0 else {
-                    self.sessionLock.unlock()
-                    return
+                let nowNs = Int64(DispatchTime.now().uptimeNanoseconds)
+                let shouldRunStep = self.sessionLock.withLock { () -> Bool in
+                    guard nowNs &- self.lastSmartStepNs >= 950_000_000 else { return false }
+                    self.lastSmartStepNs = nowNs
+                    return true
                 }
-                self.lastAdaptiveCheck = now
-                let maxCeiling = self.recommendedBitrateKbps(for: cfg)
-                var nextKbps = self.adaptiveBitrateKbps
-                var nextScale = self.adaptiveScaleFactor
+                guard shouldRunStep else { return }
 
-                if packetsLostDelta > 4 || rttMs > 85 {
-                    nextKbps = max(2_000, Int(Double(nextKbps) * 0.78))
-                    if nextKbps < 3_500 && packetsLostDelta > 8 {
-                        nextScale = max(0.75, nextScale - 0.15)
-                    }
-                } else if packetsLostDelta == 0 && rttMs < 45 {
-                    nextKbps = min(maxCeiling, max(nextKbps, Int(Double(nextKbps) * 1.15)))
-                    if nextScale < 1.0 {
-                        nextScale = min(1.0, nextScale + 0.15)
-                    }
-                } else if let bwe = availableOutBps, bwe > 0 {
-                    let bweKbps = Int(bwe / 1000)
-                    if bweKbps > nextKbps {
-                        nextKbps = min(maxCeiling, bweKbps)
-                    }
-                }
-
-                let scaleChanged = abs(nextScale - self.adaptiveScaleFactor) >= 0.08
-                self.adaptiveBitrateKbps = nextKbps
-                self.adaptiveScaleFactor = nextScale
-                self.sessionLock.unlock()
-
-                self.applyBitrateParametersToAllPeers()
-                if scaleChanged {
-                    let nextProfile = self.computeCaptureProfile()
-                    Task { [weak self] in
-                        await self?.capturer.reconfigure(profile: nextProfile)
-                    }
-                }
+                let nowSec = Double(nowNs) / 1_000_000_000.0
+                let latestCap = self.capturer.telemetrySnapshot()
+                let latestEnc = self.encoderTelemetry.snapshot()
+                let input = SmartControlInput(
+                    now: nowSec,
+                    rttMs: rttMs,
+                    hostPacketsLostDelta: packetsLostDelta,
+                    hostAvailableOutBps: availableOutBps,
+                    encoderTimeMs: latestEnc.encodeTimeMs,
+                    encoderCpuPct: SystemCapabilities.currentCpuUsagePct(),
+                    captureFps: latestCap.captureFps,
+                    realActivityFps: latestCap.realActivityFps,
+                    dirtyCoverage: latestCap.dirtyCoverage,
+                    avgEncodedFrameBytes: latestEnc.avgFrameBytes,
+                    secondsSinceLastInput: self.inputInjector.secondsSinceLastInput(),
+                    activeIceType: activeIceType,
+                    clientTelemetry: clientTelemetry
+                )
+                let decision = self.smartController.step(input: input)
+                self.applyDecisionToRuntime(decision)
             }
         }
     }
@@ -624,6 +556,9 @@ private final class PeerSession: NSObject, RTCPeerConnectionDelegate, RTCDataCha
     private let encoderFactory: VideoToolboxEncoderFactory
     let sendSignal: ([String: Any]) -> Void
     private let onConfigUpdate: (StreamConfigPayload) -> Void
+    private let onClientTelemetry: (SanitizedClientTelemetry) -> Void
+    private let onRejectedTelemetry: () -> Void
+    private let onNetworkEvent: (String) -> Void
     private let onClosed: (String) -> Void
 
     private var peerConnection: RTCPeerConnection?
@@ -646,6 +581,9 @@ private final class PeerSession: NSObject, RTCPeerConnectionDelegate, RTCDataCha
         encoderFactory: VideoToolboxEncoderFactory,
         sendSignal: @escaping ([String: Any]) -> Void,
         onConfigUpdate: @escaping (StreamConfigPayload) -> Void,
+        onClientTelemetry: @escaping (SanitizedClientTelemetry) -> Void,
+        onRejectedTelemetry: @escaping () -> Void,
+        onNetworkEvent: @escaping (String) -> Void,
         onClosed: @escaping (String) -> Void
     ) {
         self.id = id
@@ -657,6 +595,9 @@ private final class PeerSession: NSObject, RTCPeerConnectionDelegate, RTCDataCha
         self.encoderFactory = encoderFactory
         self.sendSignal = sendSignal
         self.onConfigUpdate = onConfigUpdate
+        self.onClientTelemetry = onClientTelemetry
+        self.onRejectedTelemetry = onRejectedTelemetry
+        self.onNetworkEvent = onNetworkEvent
         self.onClosed = onClosed
         super.init()
     }
@@ -736,19 +677,25 @@ private final class PeerSession: NSObject, RTCPeerConnectionDelegate, RTCDataCha
         peerConnection?.add(ice) { _ in }
     }
 
-    func applyEncodingParameters(maxBitrateBps: Int, minBitrateBps: Int, maxFramerate: Int, maintainResolution: Bool = false) {
+    func applyEncodingParameters(targetBitrateBps: Int, minBitrateBps: Int, maxFramerate: Int, maintainResolution: Bool = false) {
         guard let sender = videoSender else { return }
+        let safeMax = max(800_000, min(50_000_000, targetBitrateBps))
+        let safeMin = max(500_000, min(safeMax, minBitrateBps))
         let params = sender.parameters
         params.degradationPreference = NSNumber(value: (maintainResolution ? RTCDegradationPreference.maintainResolution : RTCDegradationPreference.maintainFramerate).rawValue)
         for enc in params.encodings {
-            enc.maxBitrateBps = NSNumber(value: maxBitrateBps)
-            enc.minBitrateBps = NSNumber(value: minBitrateBps)
+            enc.maxBitrateBps = NSNumber(value: safeMax)
+            enc.minBitrateBps = NSNumber(value: safeMin)
             enc.maxFramerate = NSNumber(value: maxFramerate)
             enc.networkPriority = .high
             enc.bitratePriority = 4.0
         }
         sender.parameters = params
-        peerConnection?.setBweMinBitrateBps(NSNumber(value: minBitrateBps), currentBitrateBps: NSNumber(value: max(minBitrateBps, min(maxBitrateBps, 8_000_000))), maxBitrateBps: NSNumber(value: maxBitrateBps))
+        peerConnection?.setBweMinBitrateBps(
+            NSNumber(value: safeMin),
+            currentBitrateBps: NSNumber(value: safeMax),
+            maxBitrateBps: NSNumber(value: safeMax)
+        )
     }
 
     func updateEncodeHints(encodeMs: Double, captureFps: Double) {
@@ -764,13 +711,22 @@ private final class PeerSession: NSObject, RTCPeerConnectionDelegate, RTCDataCha
         ch.sendData(RTCDataBuffer(data: data, isBinary: false))
     }
 
-    func collectNetworkStats(completion: @escaping (_ rttMs: Double, _ packetsLostDelta: Int64, _ availableOutBps: Double?) -> Void) {
+    func collectNetworkStats(completion: @escaping (_ rttMs: Double, _ packetsLostDelta: Int64, _ availableOutBps: Double?, _ activeIceType: String) -> Void) {
         guard let pc = peerConnection else { return }
         pc.statistics { [weak self] report in
             guard let self else { return }
             var rttMs: Double = 0
             var totalLost: Int64 = 0
             var availableOutBps: Double?
+            var candidateTypes: [String: String] = [:]
+            var activeIceType = ""
+
+            for stat in report.statistics.values {
+                if stat.type == "remote-candidate" || stat.type == "local-candidate",
+                   let cType = stat.values["candidateType"] as? String {
+                    candidateTypes[stat.id] = cType
+                }
+            }
 
             for stat in report.statistics.values {
                 if stat.type == "candidate-pair",
@@ -781,6 +737,13 @@ private final class PeerSession: NSObject, RTCPeerConnectionDelegate, RTCDataCha
                     }
                     if let bwe = (stat.values["availableOutgoingBitrate"] as? NSNumber)?.doubleValue {
                         availableOutBps = bwe
+                    }
+                    if let remId = stat.values["remoteCandidateId"] as? String,
+                       let remType = candidateTypes[remId] {
+                        activeIceType = remType
+                    } else if let locId = stat.values["localCandidateId"] as? String,
+                              let locType = candidateTypes[locId] {
+                        activeIceType = locType
                     }
                 } else if stat.type == "remote-inbound-rtp",
                           (stat.values["kind"] as? String) == "video" {
@@ -798,7 +761,7 @@ private final class PeerSession: NSObject, RTCPeerConnectionDelegate, RTCDataCha
             self.lastPacketsLost = totalLost
             self.statsLock.unlock()
 
-            completion(rttMs, delta, availableOutBps)
+            completion(rttMs, delta, availableOutBps, activeIceType)
         }
     }
 
@@ -921,6 +884,7 @@ private final class PeerSession: NSObject, RTCPeerConnectionDelegate, RTCDataCha
         case .disconnected:
             stateLabel = "Unterbrochen"
             inputInjector.releaseAll()
+            onNetworkEvent("Verbindung kurz unterbrochen")
         case .failed, .closed:
             stateLabel = "Getrennt"
             inputInjector.releaseAll()
@@ -1016,6 +980,16 @@ private final class PeerSession: NSObject, RTCPeerConnectionDelegate, RTCDataCha
                let cfgData = try? JSONSerialization.data(withJSONObject: cfgObj),
                let parsed = try? JSONDecoder().decode(StreamConfigPayload.self, from: cfgData) {
                 onConfigUpdate(parsed)
+            }
+
+        case "client_telemetry":
+            if let teleObj = obj["telemetry"],
+               let teleData = try? JSONSerialization.data(withJSONObject: teleObj),
+               let raw = try? JSONDecoder().decode(ClientTelemetryPayload.self, from: teleData),
+               let sanitized = SanitizedClientTelemetry.sanitize(raw) {
+                onClientTelemetry(sanitized)
+            } else {
+                onRejectedTelemetry()
             }
 
         default:

@@ -13,11 +13,23 @@ final class InputInjector {
     private var lastClickPos: CGPoint = .zero
     private var lastClickButton: Int = -1
     private var clickState: Int64 = 1
+    private var lastInputNs: Int64 = 0
 
     private let eventSource: CGEventSource? = CGEventSource(stateID: .hidSystemState)
 
     init(displayID: CGDirectDisplayID = CGMainDisplayID()) {
         self.displayID = displayID
+        self.lastInputNs = Int64(DispatchTime.now().uptimeNanoseconds)
+    }
+
+    func secondsSinceLastInput() -> TimeInterval {
+        let now = Int64(DispatchTime.now().uptimeNanoseconds)
+        let last = lock.withLock { lastInputNs }
+        return max(0, Double(now &- last) / 1_000_000_000.0)
+    }
+
+    private func touchInputLocked() {
+        lastInputNs = Int64(DispatchTime.now().uptimeNanoseconds)
     }
 
     func setDisplayID(_ id: CGDirectDisplayID) {
@@ -65,6 +77,7 @@ final class InputInjector {
     }
 
     func moveMouseAbsolute(xNorm: Double, yNorm: Double) {
+        lock.withLock { touchInputLocked() }
         guard AXIsProcessTrusted() else { return }
         lock.lock()
         let pt = pointInDisplay(xNorm: xNorm, yNorm: yNorm)
@@ -93,6 +106,7 @@ final class InputInjector {
     }
 
     func moveMouseRelative(dx: Double, dy: Double) {
+        lock.withLock { touchInputLocked() }
         guard AXIsProcessTrusted() else { return }
         lock.lock()
         let bounds = CGDisplayBounds(displayID)
@@ -128,6 +142,7 @@ final class InputInjector {
     }
 
     func mouseButton(button: Int, down: Bool, xNorm: Double, yNorm: Double) {
+        lock.withLock { touchInputLocked() }
         guard AXIsProcessTrusted() else { return }
         lock.lock()
         let pt = pointInDisplay(xNorm: xNorm, yNorm: yNorm)
@@ -168,6 +183,7 @@ final class InputInjector {
     }
 
     func scroll(dx: Double, dy: Double, isPixel: Bool) {
+        lock.withLock { touchInputLocked() }
         guard AXIsProcessTrusted() else { return }
         // Browser deltaY > 0 means scroll down; CGEvent wheel1 < 0 means scroll down
         let scale = isPixel ? 1.0 : 3.0
@@ -188,6 +204,7 @@ final class InputInjector {
     }
 
     func keyEvent(keyCode: UInt16, down: Bool, shift: Bool, ctrl: Bool, alt: Bool, meta: Bool) {
+        lock.withLock { touchInputLocked() }
         guard AXIsProcessTrusted() else { return }
         lock.lock()
         var flags: CGEventFlags = []
@@ -210,6 +227,7 @@ final class InputInjector {
     }
 
     func injectUnicodeText(_ text: String) {
+        lock.withLock { touchInputLocked() }
         guard AXIsProcessTrusted(), !text.isEmpty else { return }
         let utf16 = Array(text.utf16)
         if let downEv = CGEvent(keyboardEventSource: eventSource, virtualKey: 0, keyDown: true) {

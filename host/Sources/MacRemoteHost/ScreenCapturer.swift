@@ -37,7 +37,11 @@ final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
     private var lastDeliveredNs: Int64 = 0
     private var startupBoostUntilNs: Int64 = 0
     private var frameTimestampsNs: [Int64] = []
+    private var realFrameTimestampsNs: [Int64] = []
+    private var lastDirtyCoverage: Double = 1.0
+    private var idleKeepaliveFps: Int?
     private(set) var captureFps: Double = 0
+    private(set) var realActivityFps: Double = 0
     private(set) var droppedFrames: Int = 0
 
     init(useSyntheticSource: Bool = false) {
@@ -101,7 +105,8 @@ final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         startKeepaliveLoop()
     }
 
-    func reconfigure(profile: CaptureProfile) async {
+    @discardableResult
+    func reconfigure(profile: CaptureProfile) async -> Bool {
         let normalized = CaptureProfile(
             displayID: profile.displayID,
             width: Self.even(max(320, profile.width)),
@@ -119,28 +124,60 @@ final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
             currentProfile = normalized
             return (false, old, stream, useSyntheticSource, isRunning)
         }
-        if state.same { return }
+        if state.same { return true }
 
         if state.synthetic {
             if state.running {
                 startSyntheticStream(profile: normalized)
             }
-            return
+            return true
         }
 
         if state.oldDisplay != normalized.displayID || state.stream == nil {
             await stop()
-            try? await start(profile: normalized)
-            return
+            do {
+                try await start(profile: normalized)
+                return true
+            } catch {
+                print("[Capture] restart on display change failed: \(error.localizedDescription)")
+                return false
+            }
         }
 
         if let s = state.stream {
             do {
                 try await s.updateConfiguration(makeStreamConfig(for: normalized))
                 startKeepaliveLoop()
+                return true
             } catch {
                 print("[Capture] updateConfiguration failed: \(error.localizedDescription)")
+                return false
             }
+        }
+        return false
+    }
+
+    func setIdleKeepaliveFps(_ fps: Int?) {
+        let clamped = fps.map { max(10, min(60, $0)) }
+        let changed = stateLock.withLock { () -> Bool in
+            if idleKeepaliveFps == clamped { return false }
+            idleKeepaliveFps = clamped
+            return isRunning && !useSyntheticSource
+        }
+        if changed {
+            startKeepaliveLoop()
+        }
+    }
+
+    func telemetrySnapshot() -> (captureFps: Double, realActivityFps: Double, dirtyCoverage: Double, droppedFrames: Int) {
+        let now = Int64(DispatchTime.now().uptimeNanoseconds)
+        return stateLock.withLock {
+            let cutoff = now - 1_000_000_000
+            realFrameTimestampsNs.removeAll { $0 < cutoff }
+            realActivityFps = Double(realFrameTimestampsNs.count)
+            // Decay stale dirty coverage cleanly when no new frames arrived in >1s
+            let coverage = (now - lastRealFrameNs) > 1_200_000_000 ? 0.0 : lastDirtyCoverage
+            return (captureFps, realActivityFps, coverage, droppedFrames)
         }
     }
 
@@ -185,9 +222,14 @@ final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
     /// Continuously maintains target FPS frame pacing by re-emitting the latest IOSurface `CVPixelBuffer` (zero-copy)
     /// whenever ScreenCaptureKit pauses on a static desktop, preventing WebRTC VBV resets and 2fps->60fps motion stutters.
     private func startKeepaliveLoop() {
-        let targetFps = stateLock.withLock { max(30, min(120, currentProfile.fps)) }
-        let frameIntervalNs = Int64(1_000_000_000 / targetFps)
-        let pollIntervalMs = max(4, min(16, (1000 / targetFps) / 2))
+        let (targetFps, throttledIdle) = stateLock.withLock { () -> (Int, Bool) in
+            let baseFps = max(24, min(120, currentProfile.fps))
+            if let idle = idleKeepaliveFps, idle < baseFps {
+                return (max(10, idle), true)
+            }
+            return (baseFps, false)
+        }
+        let pollIntervalMs = max(4, min(25, (1000 / targetFps) / 2))
 
         let timer = DispatchSource.makeTimerSource(queue: videoQueue)
         timer.schedule(deadline: .now() + .milliseconds(pollIntervalMs), repeating: .milliseconds(pollIntervalMs))
@@ -204,8 +246,9 @@ final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
             let result: (CVPixelBuffer?, Int64) = self.stateLock.withLock {
                 guard self.isRunning, let pb = self.lastPixelBuffer else { return (nil, 0) }
                 let sinceDeliveredNs = rawNow &- self.lastDeliveredNs
-                // Emit a steady frame slightly before 1.05x frame interval so client sees locked >=60fps cadence
-                let thresholdNs = Int64(Double(frameIntervalNs) * 0.92)
+                let effectiveFps = self.idleKeepaliveFps ?? max(24, min(120, self.currentProfile.fps))
+                let effIntervalNs = Int64(1_000_000_000 / max(10, effectiveFps))
+                let thresholdNs = Int64(Double(effIntervalNs) * (throttledIdle ? 0.96 : 0.92))
                 guard sinceDeliveredNs >= thresholdNs else { return (nil, 0) }
                 let ts = max(rawNow, self.lastDeliveredNs &+ 1_000_000)
                 self.lastDeliveredNs = ts
@@ -242,16 +285,29 @@ final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
     func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
         guard type == .screen else { return }
         guard CMSampleBufferIsValid(sampleBuffer) else { return }
+        guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
 
+        var dirtyFraction: Double = 0.25
         if let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]],
-           let statusRaw = attachments.first?[.status] as? Int,
-           let status = SCFrameStatus(rawValue: statusRaw) {
-            if status == .idle || status == .blank || status == .suspended {
-                return
+           let first = attachments.first {
+            if let statusRaw = first[.status] as? Int,
+               let status = SCFrameStatus(rawValue: statusRaw) {
+                if status == .idle || status == .blank || status == .suspended {
+                    return
+                }
+            }
+            if let rectList = first[.dirtyRects] as? [NSDictionary], !rectList.isEmpty {
+                var dirtyArea: Double = 0
+                for dict in rectList {
+                    if let rect = CGRect(dictionaryRepresentation: dict) {
+                        dirtyArea += max(0, Double(rect.width * rect.height))
+                    }
+                }
+                let totalArea = Double(max(1, CVPixelBufferGetWidth(pixelBuffer) * CVPixelBufferGetHeight(pixelBuffer)))
+                dirtyFraction = min(1.0, dirtyArea / totalArea)
             }
         }
 
-        guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
         let rawNow = Int64(DispatchTime.now().uptimeNanoseconds)
 
         let ts: Int64 = stateLock.withLock {
@@ -259,10 +315,18 @@ final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
             lastPixelBuffer = pixelBuffer
             lastRealFrameNs = monotonicTs
             lastDeliveredNs = monotonicTs
-            frameTimestampsNs.append(monotonicTs)
+            lastDirtyCoverage = dirtyFraction
+            if dirtyFraction >= 0.02 {
+                // Snap back to full responsiveness immediately on visual motion
+                idleKeepaliveFps = nil
+            }
             let cutoff = monotonicTs - 1_000_000_000
+            frameTimestampsNs.append(monotonicTs)
             frameTimestampsNs.removeAll { $0 < cutoff }
+            realFrameTimestampsNs.append(monotonicTs)
+            realFrameTimestampsNs.removeAll { $0 < cutoff }
             captureFps = Double(frameTimestampsNs.count)
+            realActivityFps = Double(realFrameTimestampsNs.count)
             return monotonicTs
         }
 
@@ -339,10 +403,16 @@ final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         let ts = Int64(DispatchTime.now().uptimeNanoseconds)
         stateLock.lock()
         lastPixelBuffer = pb
+        lastRealFrameNs = ts
+        lastDeliveredNs = ts
+        lastDirtyCoverage = 0.25
         frameTimestampsNs.append(ts)
+        realFrameTimestampsNs.append(ts)
         let cutoff = ts - 1_000_000_000
         frameTimestampsNs.removeAll { $0 < cutoff }
+        realFrameTimestampsNs.removeAll { $0 < cutoff }
         captureFps = Double(frameTimestampsNs.count)
+        realActivityFps = Double(realFrameTimestampsNs.count)
         stateLock.unlock()
 
         delegate?.screenCapturer(self, didCapture: pb, timestampNs: ts)

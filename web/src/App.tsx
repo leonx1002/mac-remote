@@ -128,8 +128,9 @@ export const App: React.FC = () => {
         onClose={() => setBenchmarkOpen(false)}
         connected={phase === 'connected'}
         metrics={metrics}
-        activeProfile={config.profile}
+        currentConfig={config}
         onSelectProfile={applyProfile}
+        onRestoreConfig={updateConfig}
       />
     </>
   );

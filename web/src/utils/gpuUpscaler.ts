@@ -4,6 +4,11 @@ const SOFTWARE_RENDERER_RE = /swiftshader|llvmpipe|softpipe|microsoft basic rend
 
 let cachedCaps: GpuUpscaleCapabilities | null = null;
 
+/** Returns cached GPU capabilities without creating a WebGL context on latency-critical paths. */
+export function getCachedGpuUpscaleCapabilities(): GpuUpscaleCapabilities | null {
+  return cachedCaps;
+}
+
 /** Probes browser WebGL2/GPU capabilities once and reports if hardware shader upscaling is supported. */
 export function detectGpuUpscaleCapabilities(): GpuUpscaleCapabilities {
   if (cachedCaps) return cachedCaps;
@@ -30,7 +35,6 @@ export function detectGpuUpscaleCapabilities(): GpuUpscaleCapabilities {
       antialias: false,
       depth: false,
       stencil: false,
-      powerPreference: 'high-performance',
     });
     if (gl) {
       maxTextureSize = Number(gl.getParameter(gl.MAX_TEXTURE_SIZE)) || 0;
@@ -188,7 +192,6 @@ export class WebGL2GpuUpscaler {
       depth: false,
       stencil: false,
       preserveDrawingBuffer: false,
-      powerPreference: 'high-performance',
     });
     if (!gl) {
       throw new Error('WebGL2 nicht verfügbar');

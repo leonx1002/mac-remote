@@ -14,6 +14,15 @@ import {
   StreamingProfile,
 } from '../types/protocol';
 import { decodePong, encodePing } from '../utils/binaryInput';
+import { getCachedGpuUpscaleCapabilities } from '../utils/gpuUpscaler';
+import {
+  buildHostStreamPayload,
+  CLIENT_PROTOCOL_VERSION,
+  DEFAULT_SMART_OPTIONS,
+  isHostSmartStreamingSupported,
+  normalizeStreamConfig,
+  sanitizeClientTelemetry,
+} from '../utils/smartStreaming';
 import { performPasskeyLogin, performPasskeyRegistration } from '../utils/webauthn';
 
 const CONFIG_STORAGE_KEY = 'macremote.streamConfig';
@@ -54,8 +63,23 @@ export function getDeviceLabel(): string {
   return `${osLabel} (${browser})`;
 }
 
-export function profilePresetPatch(profile: StreamingProfile): Partial<StreamConfig> {
+export function profilePresetPatch(
+  profile: StreamingProfile,
+  currentSmart = DEFAULT_SMART_OPTIONS
+): Partial<StreamConfig> {
   switch (profile) {
+    case 'smart':
+      return {
+        profile: 'smart',
+        streamingMode: 'low-latency',
+        resolution: 'auto',
+        fps: 'auto',
+        bitrateMode: 'auto',
+        smartStreaming: {
+          ...currentSmart,
+          enabled: true,
+        },
+      };
     case 'gaming':
       return {
         profile: 'gaming',
@@ -63,6 +87,10 @@ export function profilePresetPatch(profile: StreamingProfile): Partial<StreamCon
         resolution: 'auto',
         fps: 'auto',
         bitrateMode: 'auto',
+        smartStreaming: {
+          ...currentSmart,
+          enabled: false,
+        },
       };
     case 'high-quality':
       return {
@@ -71,6 +99,10 @@ export function profilePresetPatch(profile: StreamingProfile): Partial<StreamCon
         resolution: '1440p',
         fps: 'auto',
         bitrateMode: 'auto',
+        smartStreaming: {
+          ...currentSmart,
+          enabled: false,
+        },
       };
     case 'remote-work':
     default:
@@ -80,6 +112,10 @@ export function profilePresetPatch(profile: StreamingProfile): Partial<StreamCon
         resolution: 'auto',
         fps: 'auto',
         bitrateMode: 'auto',
+        smartStreaming: {
+          ...currentSmart,
+          enabled: false,
+        },
       };
   }
 }
@@ -89,7 +125,7 @@ export function defaultStreamConfig(): StreamConfig {
   const touch = device === 'ipad' || device === 'iphone' || (navigator.maxTouchPoints || 0) > 0;
   const saved = localStorage.getItem(CONFIG_STORAGE_KEY);
   const base: StreamConfig = {
-    profile: 'remote-work',
+    profile: 'smart',
     resolution: 'auto',
     fps: 'auto',
     bitrateMode: 'auto',
@@ -103,10 +139,11 @@ export function defaultStreamConfig(): StreamConfig {
     pointerLock: false,
     mapCtrlToCmd: device === 'windows',
     unicodeTextMode: false,
+    smartStreaming: { ...DEFAULT_SMART_OPTIONS },
   };
   if (!saved) return base;
   try {
-    return { ...base, ...JSON.parse(saved) };
+    return normalizeStreamConfig(JSON.parse(saved) as Partial<StreamConfig>, base);
   } catch {
     return base;
   }
@@ -124,6 +161,10 @@ export function detectClientCapabilities(): ClientCapabilities {
   } catch {
     // ignore
   }
+  const cachedGpu = getCachedGpuUpscaleCapabilities();
+  const webgl2Available = cachedGpu ? cachedGpu.supported : typeof WebGL2RenderingContext !== 'undefined';
+  const features = ['smart-streaming-v1'];
+  if (webgl2Available) features.push('gpu-upscale-v1');
   return {
     maxWidth: Math.max(window.screen.width || 1920, window.innerWidth),
     maxHeight: Math.max(window.screen.height || 1080, window.innerHeight),
@@ -133,6 +174,10 @@ export function detectClientCapabilities(): ClientCapabilities {
     supportsH264,
     supportsPointerLock: typeof document.documentElement.requestPointerLock === 'function',
     touchCapable: (navigator.maxTouchPoints || 0) > 0,
+    protocolVersion: CLIENT_PROTOCOL_VERSION,
+    features,
+    gpuUpscaleSupported: webgl2Available,
+    gpuHardwareAccelerated: cachedGpu?.hardwareAccelerated ?? webgl2Available,
   };
 }
 
@@ -471,21 +516,24 @@ export function useRemoteSession() {
   const updateConfig = useCallback(
     (patch: Partial<StreamConfig>) => {
       setConfig((prev) => {
-        const next = { ...prev, ...patch };
+        const mergedSmart = patch.smartStreaming
+          ? { ...prev.smartStreaming, ...patch.smartStreaming }
+          : prev.smartStreaming;
+        let nextProfile = patch.profile ?? prev.profile;
+        if (patch.smartStreaming?.enabled === true && nextProfile !== 'smart') {
+          nextProfile = 'smart';
+        } else if (patch.smartStreaming?.enabled === false && nextProfile === 'smart') {
+          nextProfile = 'remote-work';
+        }
+        const next = normalizeStreamConfig(
+          { ...prev, ...patch, profile: nextProfile, smartStreaming: mergedSmart },
+          prev
+        );
         configRef.current = next;
         localStorage.setItem(CONFIG_STORAGE_KEY, JSON.stringify(next));
 
-        const hostPayload = {
-          profile: next.profile,
-          resolution: next.resolution,
-          fps: String(next.fps),
-          bitrateMode: next.bitrateMode,
-          manualBitrateKbps: next.manualBitrateKbps,
-          streamingMode: next.streamingMode,
-          codec: next.codec,
-          hardwareEncoding: next.hardwareEncoding,
-          hideRemoteCursor: Boolean(next.hideRemoteCursor),
-        };
+        const hostSupportsSmart = isHostSmartStreamingSupported(latestHostInfoRef.current);
+        const hostPayload = buildHostStreamPayload(next, hostSupportsSmart);
         if (controlChannelRef.current?.readyState === 'open') {
           controlChannelRef.current.send(JSON.stringify({ type: 'update_config', config: hostPayload }));
         } else if (wsRef.current?.readyState === WebSocket.OPEN) {
@@ -502,7 +550,7 @@ export function useRemoteSession() {
 
   const applyProfile = useCallback(
     (profile: StreamingProfile) => {
-      updateConfig(profilePresetPatch(profile));
+      updateConfig(profilePresetPatch(profile, configRef.current.smartStreaming));
     },
     [updateConfig]
   );
@@ -554,20 +602,11 @@ export function useRemoteSession() {
             setPhase('negotiating');
             setStatusMessage('Starte Stream…');
             const cfg = configRef.current;
+            const hostSupportsSmart = isHostSmartStreamingSupported(msg.hostInfo);
             ws.send(
               JSON.stringify({
                 type: 'start_stream',
-                config: {
-                  profile: cfg.profile,
-                  resolution: cfg.resolution,
-                  fps: String(cfg.fps),
-                  bitrateMode: cfg.bitrateMode,
-                  manualBitrateKbps: cfg.manualBitrateKbps,
-                  streamingMode: cfg.streamingMode,
-                  codec: cfg.codec,
-                  hardwareEncoding: cfg.hardwareEncoding,
-                  hideRemoteCursor: Boolean(cfg.hideRemoteCursor),
-                },
+                config: buildHostStreamPayload(cfg, hostSupportsSmart),
               })
             );
             break;
@@ -773,6 +812,7 @@ export function useRemoteSession() {
         let codecName = 'H.264';
         let codecId: string | undefined;
         let candidateType = '—';
+        let availableIncomingKbps: number | undefined;
 
         const candidateTypes = new Map<string, string>();
         const codecs = new Map<string, string>();
@@ -806,6 +846,9 @@ export function useRemoteSession() {
           } else if (report.type === 'candidate-pair' && report.state === 'succeeded' && report.nominated) {
             if (typeof report.currentRoundTripTime === 'number') {
               rttSec = report.currentRoundTripTime;
+            }
+            if (typeof report.availableIncomingBitrate === 'number' && report.availableIncomingBitrate > 0) {
+              availableIncomingKbps = Math.round(report.availableIncomingBitrate / 1000);
             }
             const remType = candidateTypes.get(report.remoteCandidateId) || candidateTypes.get(report.localCandidateId);
             if (remType) {
@@ -873,8 +916,32 @@ export function useRemoteSession() {
         else if (rttMs > 40 || lossPct > 0.8) networkQuality = 'fair';
         else if (rttMs > 18 || lossPct > 0.1) networkQuality = 'good';
 
+        const measuredFps = Math.round(framesPerSecond) || Math.round(hostStats?.encodedFps ?? 0);
+
+        if (
+          controlChannelRef.current?.readyState === 'open' &&
+          isHostSmartStreamingSupported(latestHostInfoRef.current)
+        ) {
+          const telemetryPayload = sanitizeClientTelemetry({
+            fps: measuredFps,
+            decodeTimeMs,
+            framesDropped,
+            rttMs,
+            jitterMs,
+            jitterBufferDelayMs: jbMs,
+            packetLossPct: lossPct,
+            measuredBitrateKbps: bitrateKbps,
+            availableDownlinkKbps: availableIncomingKbps,
+          });
+          if (telemetryPayload) {
+            controlChannelRef.current.send(
+              JSON.stringify({ type: 'client_telemetry', telemetry: telemetryPayload })
+            );
+          }
+        }
+
         setMetrics({
-          fps: Math.round(framesPerSecond) || Math.round(hostStats?.encodedFps ?? 0),
+          fps: measuredFps,
           captureFps: Math.round(hostStats?.captureFps ?? 0),
           bitrateKbps,
           targetBitrateKbps: hostStats?.targetBitrateKbps ?? 0,
@@ -882,6 +949,7 @@ export function useRemoteSession() {
           height: frameHeight || hostStats?.height || 0,
           rttMs,
           jitterMs,
+          jitterBufferDelayMs: jbMs,
           decodeTimeMs,
           decoderImplementation: decoderImpl,
           encodeTimeMs,
@@ -893,6 +961,7 @@ export function useRemoteSession() {
           networkQuality,
           iceCandidateType: candidateType,
           cpuUsagePct: hostStats?.cpuUsagePct ?? 0,
+          smartStreaming: hostStats?.smartStreaming,
         });
       } catch {
         // ignore

@@ -9,6 +9,7 @@ import {
   Monitor,
   Settings,
   ShieldCheck,
+  Sliders,
   Sparkles,
   Wifi,
   Zap,
@@ -125,7 +126,18 @@ export const HomeView: React.FC<Props> = ({
             <div className="info-label" style={{ marginBottom: 10 }}>
               Streaming-Profil wählen
             </div>
-            <div className="profile-cards">
+            <div className="profile-cards four">
+              <button
+                type="button"
+                className={`profile-pill profile-card ${activeProfile === 'smart' ? 'active' : ''}`}
+                onClick={() => onSelectProfile('smart')}
+              >
+                <div className="profile-card-top">
+                  <Sliders size={16} />
+                  <span>Smart Streaming</span>
+                </div>
+                <span className="profile-card-sub">Auto • Adaptiv & Inhalt</span>
+              </button>
               <button
                 type="button"
                 className={`profile-pill profile-card ${activeProfile === 'remote-work' ? 'active' : ''}`}
@@ -135,7 +147,7 @@ export const HomeView: React.FC<Props> = ({
                   <Laptop size={16} />
                   <span>Remote Work</span>
                 </div>
-                <span className="profile-card-sub">1080p • 60 FPS Fokus</span>
+                <span className="profile-card-sub">Manuell • 1080p Textfokus</span>
               </button>
               <button
                 type="button"
@@ -146,7 +158,7 @@ export const HomeView: React.FC<Props> = ({
                   <Gamepad2 size={16} />
                   <span>Gaming</span>
                 </div>
-                <span className="profile-card-sub">1080p • Ultra-Low Latency</span>
+                <span className="profile-card-sub">Manuell • Ultra-Low Latency</span>
               </button>
               <button
                 type="button"
@@ -157,7 +169,7 @@ export const HomeView: React.FC<Props> = ({
                   <Sparkles size={16} />
                   <span>High Quality</span>
                 </div>
-                <span className="profile-card-sub">1440p • Max. Detail</span>
+                <span className="profile-card-sub">Manuell • 1440p Detail</span>
               </button>
             </div>
           </div>

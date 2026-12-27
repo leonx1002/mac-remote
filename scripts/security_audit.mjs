@@ -175,7 +175,9 @@ async function main() {
     const publicInfo = JSON.parse((await httpsReq('/api/info')).body.toString());
     assert.equal(publicInfo.iceServers[0].username, undefined);
     assert.equal(publicInfo.iceServers[0].credential, undefined);
-    console.log('[SEC] Unauthenticated username & TURN secret minimization verified.');
+    assert.equal(publicInfo.protocolVersion, 2);
+    assert.ok(Array.isArray(publicInfo.supportedFeatures) && publicInfo.supportedFeatures.includes('smart-streaming-v1'));
+    console.log('[SEC] Unauthenticated username & TURN secret minimization + feature negotiation verified.');
 
     // 3. Protected routes require authentication
     for (const [m, p] of [
@@ -251,6 +253,31 @@ async function main() {
       assert.equal(mode, 0o600, `Expected 0600 on ${rel}, got ${mode.toString(8)}`);
     }
     console.log('[SEC] File permissions (0600) on auth DB & TLS keys verified.');
+
+    // 8. Unauthenticated WebSocket cannot mutate stream settings
+    await new Promise((resolve, reject) => {
+      const ws = new WebSocket(`ws://127.0.0.1:${HTTP_PORT}/ws`);
+      const timer = setTimeout(() => {
+        ws.close();
+        reject(new Error('Unauthenticated WS check timed out'));
+      }, 4000);
+      ws.addEventListener('open', () => {
+        ws.send(JSON.stringify({ type: 'update_config', config: { resolution: '4k', manualBitrateKbps: 999999 } }));
+      });
+      ws.addEventListener('message', (ev) => {
+        const msg = JSON.parse(String(ev.data));
+        if (msg.type === 'auth_error') {
+          clearTimeout(timer);
+          ws.close();
+          resolve();
+        }
+      });
+      ws.addEventListener('error', (err) => {
+        clearTimeout(timer);
+        reject(err);
+      });
+    });
+    console.log('[SEC] Unauthenticated WebSocket stream config change blocked.');
     console.log('[SEC] ALL SECURITY AUDIT CHECKS PASSED!');
   } finally {
     proc.kill('SIGTERM');

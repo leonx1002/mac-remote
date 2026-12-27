@@ -353,6 +353,10 @@ select {
   gap: 10px;
 }
 
+.profile-cards.four {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
 .profile-card {
   height: auto;
   min-height: 70px;
@@ -720,6 +724,14 @@ select {
 .perf-val {
   color: var(--text);
   font-weight: 600;
+  text-align: right;
+}
+
+.perf-truncate {
+  max-width: 155px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .perf-val.good {
@@ -791,6 +803,15 @@ select {
   display: flex;
   flex-direction: column;
   gap: 10px;
+}
+
+.setting-section-title {
+  font-size: 11px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  color: var(--text-muted);
+  margin: 2px 0 -2px;
 }
 
 .setting-row {
@@ -908,9 +929,15 @@ input[type="checkbox"] {
   font-weight: 600;
 }
 
+.bench-row-highlight {
+  background: rgba(255, 255, 255, 0.08);
+  font-weight: 600;
+}
+
 @media (max-width: 640px) {
   .info-grid,
-  .profile-cards {
+  .profile-cards,
+  .profile-cards.four {
     grid-template-columns: 1fr;
   }
   .control-bar {

@@ -160,6 +160,8 @@ final class HttpWebSocketServer {
             macModel: SystemCapabilities.macModel(),
             macOSVersion: SystemCapabilities.macOSVersion(),
             version: SystemCapabilities.appVersion,
+            protocolVersion: SmartStreamingProtocol.version,
+            supportedFeatures: SmartStreamingProtocol.supportedFeatures,
             online: true,
             requiresApproval: configStore.config.requireManualApproval,
             authConfigured: authManager.isAccountConfigured,

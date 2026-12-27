@@ -2,10 +2,50 @@ export type ResolutionPreset = 'auto' | '720p' | '1080p' | '1440p' | '4k';
 export type FpsOption = 'auto' | 30 | 60 | 90 | 120;
 export type BitrateMode = 'auto' | 'manual';
 export type StreamingMode = 'low-latency' | 'balanced' | 'high-quality';
-export type StreamingProfile = 'remote-work' | 'gaming' | 'high-quality';
+export type ControlMode = 'smart' | 'manual';
+export type StreamingProfile = 'smart' | 'remote-work' | 'gaming' | 'high-quality';
 export type CodecPreference = 'auto' | 'h264' | 'h264-baseline' | 'vp9' | 'av1' | 'vp8' | 'hevc';
 export type UpscalingMode = 'auto' | 'off' | 'cas' | 'lanczos-cas';
 export type DeviceType = 'ipad' | 'iphone' | 'mac' | 'windows' | 'other';
+
+export interface SmartStreamingOptions {
+  enabled: boolean;
+  autoResolution: boolean;
+  autoFps: boolean;
+  autoBitrate: boolean;
+  contentAware: boolean;
+}
+
+export interface SmartStreamingHostState {
+  enabled: boolean;
+  active: boolean;
+  qualityTierLabel: string;
+  networkGradeLabel: string;
+  sceneLabel: string;
+  targetBitrateKbps: number;
+  measuredBandwidthKbps: number;
+  targetWidth: number;
+  targetHeight: number;
+  targetFps: number;
+  adaptationCount: number;
+  lastAdjustmentSummary: string;
+  lastAdjustmentReason: string;
+  protocolVersion: number;
+}
+
+export interface ClientTelemetryPayload {
+  protocolVersion: number;
+  timestampMs: number;
+  fps: number;
+  decodeTimeMs: number;
+  framesDropped: number;
+  rttMs?: number;
+  jitterMs: number;
+  jitterBufferDelayMs: number;
+  packetLossPct?: number;
+  measuredBitrateKbps: number;
+  availableDownlinkKbps?: number;
+}
 
 export interface GpuUpscaleCapabilities {
   supported: boolean;
@@ -31,6 +71,7 @@ export interface StreamConfig {
   pointerLock: boolean;
   mapCtrlToCmd: boolean;
   unicodeTextMode: boolean;
+  smartStreaming: SmartStreamingOptions;
 }
 
 export interface ClientCapabilities {
@@ -42,6 +83,10 @@ export interface ClientCapabilities {
   supportsH264: boolean;
   supportsPointerLock: boolean;
   touchCapable: boolean;
+  protocolVersion: number;
+  features: string[];
+  gpuUpscaleSupported: boolean;
+  gpuHardwareAccelerated: boolean;
 }
 
 export interface DisplayInfo {
@@ -61,7 +106,7 @@ export interface HostCapabilities {
   hardwareH264: boolean;
   hardwareHevc: boolean;
   hevcWebRtcSupported: boolean;
-  supportedWebRtcCodecs?: string[];
+  supportedWebRtcCodecs: string[];
   displays: DisplayInfo[];
 }
 
@@ -79,7 +124,9 @@ export interface HostPublicInfo {
   hostName: string;
   macModel: string;
   macOSVersion: string;
-  version: String;
+  version: string;
+  protocolVersion?: number;
+  supportedFeatures?: string[];
   online: boolean;
   requiresApproval: boolean;
   authConfigured?: boolean;
@@ -153,6 +200,7 @@ export interface HostStatsPayload {
   droppedCaptureFrames: number;
   activeResolutionLabel: string;
   adaptiveScaleFactor: number;
+  smartStreaming?: SmartStreamingHostState;
 }
 
 export interface PerformanceMetrics {
@@ -164,6 +212,7 @@ export interface PerformanceMetrics {
   height: number;
   rttMs: number;
   jitterMs: number;
+  jitterBufferDelayMs?: number;
   decodeTimeMs: number;
   decoderImplementation: string;
   encodeTimeMs: number;
@@ -176,17 +225,24 @@ export interface PerformanceMetrics {
   iceCandidateType: string;
   cpuUsagePct: number;
   upscaleLabel?: string;
+  smartStreaming?: SmartStreamingHostState;
 }
 
 export interface BenchmarkResult {
   profile: StreamingProfile;
+  label: string;
   avgFps: number;
   minFps: number;
+  fpsStabilityPct: number;
   avgRttMs: number;
   avgJitterMs: number;
+  avgPacketLossPct: number;
   avgLatencyMs: number;
   avgBitrateKbps: number;
+  avgEncodeTimeMs: number;
+  avgDecodeTimeMs: number;
   framesDroppedDelta: number;
+  adaptationCount: number;
   resolution: string;
   transport: string;
 }
